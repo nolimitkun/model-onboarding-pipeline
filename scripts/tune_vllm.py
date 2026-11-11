@@ -6,7 +6,7 @@ Backends:
   --backend llmisvc (pipeline): runs as a CPU pod in the tools cluster. Each start is a
       rollout of ONE trial LLMInferenceService (<slug>-tune) in the HPRD cluster, through
       a kubeconfig scoped to the HPRD trial namespace, rendered by render_llmisvc.py: the
-      exact serving path (KServe, gateway, scheduler, NAS weights) the release will use.
+      exact serving path (KServe, gateway, scheduler, weight store) the release will use.
       Bench and reference eval go through the HPRD gateway. The object is deleted at the end.
   --backend local: `vllm serve` subprocesses in this pod (needs a GPU; local experiments).
 
@@ -148,7 +148,8 @@ class LlmisvcServer:
             parallelism=json.loads(args.parallelism), startup_timeout=args.startup_timeout,
             load_format=args.load_format, compile_cache_pvc=args.compile_cache_pvc,
             gateway_ref=args.gateway_ref, api_key_secret=args.api_key_secret,
-            trial=log_path.parent.name, labels={"onboarding/role": "tune"})
+            trial=log_path.parent.name, labels={"onboarding/role": "tune"},
+            s3_endpoint=args.s3_endpoint)
         self.hash = render_llmisvc.spec_hash(obj)
         self.base_url = render_llmisvc.served_url(args.gateway_url, self.ns, self.name)
         self.failed = False
@@ -415,7 +416,8 @@ def main():
     p.add_argument("--backend", choices=["local", "llmisvc"], default="local")
     # --- llmisvc backend: the trial LLMInferenceService in the HPRD cluster ---
     p.add_argument("--image", help="runtime image@sha256")
-    p.add_argument("--weights-uri", help="pvc://<serving claim>/models/<slug>/<rev>")
+    p.add_argument("--weights-uri", help="s3://<bucket>/<repo>/<rev> (or pvc://<claim>/<path>)")
+    p.add_argument("--s3-endpoint", default="", help="weight store endpoint, for s3:// weights")
     p.add_argument("--parallelism", default='{"tensor": 1}')
     p.add_argument("--llmisvc-name")
     p.add_argument("--llmisvc-namespace")

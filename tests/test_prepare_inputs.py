@@ -24,7 +24,8 @@ def test_default_inputs_and_long_trial_names(params):
     params["hf-repo"] = "mistralai/" + "Model-" + "x" * 80
     out = identifiers(params)
     assert len(out["model-slug"] + "-tune") <= 63
-    assert out["weights-uri"].startswith("pvc://model-weights/models/")
+    assert out["weights-uri"].startswith("s3://models/mistralai--model-")
+    assert out["weights-path"] == "models/" + out["weights-uri"].removeprefix("s3://models/")
     assert out["tune-url"] == out["hprd-url"] + "-tune"
 
 
@@ -33,6 +34,7 @@ def test_default_inputs_and_long_trial_names(params):
     ("hf-repo", "../../escape"), ("hf-revision", "main"),
     ("hprd-namespace", "default; id"), ("hprd-gateway-url", "file:///etc/passwd"),
     ("prod-gateway-url", "https://user:pass@example.test"),
+    ("weights-s3-endpoint", "file:///etc"), ("weights-bucket", "../x"),
     ("traffic-profile", "../../escape"), ("tune-cache", "anything"),
     ("allow-remote-code", "TRUE"), ("tune-max-concurrency", "0"),
     ("tune-n-trials", "-1"), ("slo-itl-p99-ms", "nan"),

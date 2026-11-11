@@ -4,9 +4,9 @@ Renders the base (`kubectl kustomize .`) into local/build/onboarding.yaml with t
 local deviations below. The base files are never edited by this script.
 
 Local deviations (and why):
-  1. clusters: HPRD / prod = namespaces model-hprd / model-prod behind their own
-     Gateways (kserve/gw-hprd, kserve/gw-prod); gateway URLs looked up from the
-     Envoy Services                                           (one minikube, three "clusters")
+  1. clusters: HPRD / prod = namespaces model-hprd / model-prod, both behind the
+     platform's agentgateway (mini-platform/agentgateway-proxy)
+                                                              (one minikube, three "clusters")
   2. gpu-pool-limits: add `rtx5090x1: "1"`                    (one GPU: serialize GPU pods)
   3. internal-mirrors -> public PyPI / HF / trivy DB         (no internal mirrors)
   4. sync-runtime / scan-image use CA-carrying images          (registry.internal has a local CA)
@@ -44,21 +44,12 @@ def sub(text: str, old: str, new: str, what: str) -> str:
     return text.replace(old, new)
 
 
-def gateway_url(gw: str) -> str:
-    out = subprocess.check_output(
-        ["kubectl", "-n", "envoy-gateway-system", "get", "svc", "-o", "json",
-         "-l", f"gateway.envoyproxy.io/owning-gateway-name={gw},gateway.envoyproxy.io/owning-gateway-namespace=kserve"],
-        text=True)
-    items = json.loads(out)["items"]
-    if len(items) != 1:
-        sys.exit(f"render: expected one Envoy Service for Gateway kserve/{gw}, got {len(items)} "
-                 "(run local/infra/kserve/install.sh)")
-    return f"http://{items[0]['metadata']['name']}.envoy-gateway-system.svc"
-
-
+GATEWAY = "http://agentgateway-proxy.mini-platform.svc.cluster.local"
 LOCAL_PARAMS = {
-    "hprd-gateway-ref": "kserve/gw-hprd",
-    "prod-gateway-ref": "kserve/gw-prod",
+    "hprd-gateway-ref": "mini-platform/agentgateway-proxy",
+    "prod-gateway-ref": "mini-platform/agentgateway-proxy",
+    "hprd-gateway-url": GATEWAY,
+    "prod-gateway-url": GATEWAY,
     "upstream-window-days": "365",
 }
 
@@ -96,8 +87,7 @@ def pin_workflow_images(node, images: dict):
 
 def patch_workflow(wf: dict, images=None) -> dict:
     spec = wf["spec"]
-    local = {**LOCAL_PARAMS, "hprd-gateway-url": gateway_url("gw-hprd"),
-             "prod-gateway-url": gateway_url("gw-prod")}
+    local = LOCAL_PARAMS
     for prm in spec["arguments"]["parameters"]:
         if prm["name"] in local:
             prm["value"] = local[prm["name"]]

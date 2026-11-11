@@ -131,7 +131,7 @@ def llm_args(tmp_path):
         weights_uri="pvc://model-weights/models/org--m/" + "0" * 40, parallelism='{"tensor": 1}',
         llmisvc_name="m-tune", llmisvc_namespace="model-hprd", gateway_url="http://gw",
         gateway_ref="kserve/gw-hprd", api_key_secret="hprd-model-key", load_format="runai_streamer",
-        compile_cache_pvc="vllm-compile-cache", startup_timeout=60)
+        compile_cache_pvc="vllm-compile-cache", startup_timeout=60, s3_endpoint="")
 
 
 def pod(h, ready=True, waiting=""):

@@ -24,16 +24,16 @@ def validate_inputs(params):
         value = params[name]
         if len(value) > 63 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", value):
             raise ValueError(f"{name} must be a Kubernetes label")
-    for name in ("weights-pvc-rw", "serving-weights-pvc", "compile-cache-pvc"):
+    for name in ("weights-pvc-rw", "compile-cache-pvc"):
         value = params[name]
         if len(value) > 253 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", value):
             raise ValueError(f"{name} must be a Kubernetes resource name")
-    for name in ("hprd-gateway-url", "prod-gateway-url"):
+    for name in ("hprd-gateway-url", "prod-gateway-url", "weights-s3-endpoint"):
         value = params[name]
         url = urlsplit(value)
         if (url.scheme not in ("http", "https") or not url.hostname or url.username
                 or url.password or url.query or url.fragment or any(c.isspace() for c in value)):
-            raise ValueError(f"{name} must be an HTTP(S) gateway URL without credentials")
+            raise ValueError(f"{name} must be an HTTP(S) URL without credentials")
     for name in ("hprd-gateway-ref", "prod-gateway-ref"):
         if params[name] and not re.fullmatch(r"[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*", params[name]):
             raise ValueError(f"{name} must be namespace/name")
@@ -43,8 +43,9 @@ def validate_inputs(params):
             raise ValueError(f"{name} must be a single identifier")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", params["vllm-version"]):
         raise ValueError("vllm-version must be an image tag")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", params["artifacts-bucket"]):
-        raise ValueError("artifacts-bucket must be an S3 bucket name")
+    for name in ("artifacts-bucket", "weights-bucket"):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", params[name]):
+            raise ValueError(f"{name} must be an S3 bucket name")
     if params["tune-cache"] not in ("use", "refresh"):
         raise ValueError("tune-cache must be use or refresh")
     for name in ("allow-pickle", "allow-remote-code"):
@@ -79,9 +80,12 @@ def identifiers(params):
     suffix = hashlib.sha256(f"{repo}@{rev}".encode()).hexdigest()[:6]
     # Leave room for the tuning resource's '-tune' suffix within DNS's 63 characters.
     slug = f"{base[:41].rstrip('-')}-{rev[:8]}-{suffix}"
-    weights = "models/" + re.sub(r"[^a-z0-9._-]", "--", repo.lower()) + f"/{rev}"
+    # <repo>/<revision>: the write-once prefix in the weight store (weights-uri) and,
+    # under models/, the scanned copy on this cluster's work volume (weights-path)
+    key = re.sub(r"[^a-z0-9._-]", "--", repo.lower()) + f"/{rev}"
+    weights = f"models/{key}"
     out = {"model-id": f"{repo}@{rev}", "model-slug": slug, "weights-path": weights,
-           "weights-uri": f"pvc://{params['serving-weights-pvc']}/{weights}"}
+           "weights-uri": f"s3://{params['weights-bucket']}/{key}"}
     for env in ("hprd", "prod"):
         out[f"{env}-url"] = f"{params[f'{env}-gateway-url'].rstrip('/')}/{params[f'{env}-namespace']}/{slug}"
     out["tune-url"] = out["hprd-url"] + "-tune"

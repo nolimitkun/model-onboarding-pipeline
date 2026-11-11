@@ -5,14 +5,18 @@
 #     -p hf-repo=meta-llama/Llama-3.1-8B-Instruct -p hf-revision=<sha> -p vllm-version=v0.x.y
 #
 # Topology: this workflow runs in a TOOLS cluster (no GPU). HPRD and prod are separate
-# clusters serving with KServe LLMInferenceService, reached only through their gateways
-# (hprd-gateway-url / prod-gateway-url); releases go through GitOps (gitops-promote),
-# tuning trials through a kubeconfig scoped to the HPRD trial namespace.
+# clusters serving with KServe LLMInferenceService, reached only through the platform's
+# AI gateway (agentgateway; hprd-gateway-url / prod-gateway-url): each deployment's
+# KServe path route attaches to it, the pipeline calls it with its own gateway key
+# (Secret gateway-key: a platform project allowed to call deployments), and the gateway
+# sends the vLLM key itself. Releases go through GitOps (gitops-promote), tuning trials
+# through a kubeconfig scoped to the HPRD trial namespace.
 #
 # Trust chain enforced by this template:
-#   - weights: scanned once on the shared NAS, then published by an atomic rename into a
-#     write-once directory with a checksum manifest; serving clusters mount the NAS
-#     read-only (model.uri pvc://...), nothing copies the weights again.
+#   - weights: scanned once on this cluster's work volume, then published to the weight
+#     store (S3, MinIO on the platform) under a write-once prefix with their checksum
+#     manifest, read back and verified; serving clusters stream them from there with a
+#     read-only account (model.uri s3://..., vLLM's runai streamer), no copy per pod.
 #   - runtime: mirrored once, then referenced ONLY by digest (never by tag).
 #   - gates: a human decision recorded by the approval sensor is REQUIRED;
 #     no timeout ever turns into an approval.
@@ -79,13 +83,21 @@ spec:
       # Recorded in the tuning cache key: the gateway / scheduler path is part of what is measured.
       - name: serving-stack
         value: "kserve-v0.21.0"
-      # --- weights on the shared NAS ---
-      - name: weights-pvc-rw         # claim in THIS cluster, read-write (download, scan, publish)
+      # --- weights ---
+      # Work volume in THIS cluster, read-write: download, scan, and the verified copy the
+      # tools steps read tokenizer and config from.
+      - name: weights-pvc-rw
         value: "model-weights-rw"
-      - name: serving-weights-pvc    # claim name in the serving clusters, mounted read-only
-        value: "model-weights"
-      # vLLM loader: concurrent large reads keep the NAS busy (single-stream safetensors
-      # reads leave most of the bandwidth idle).
+      # The weight store (S3): published weights live under s3://<bucket>/<repo>/<rev>/,
+      # write-once (object locking on the bucket). The endpoint is what the SERVING
+      # clusters' vLLM pods use; their read-only account is Secret model-weights-s3 in the
+      # serving namespace.
+      - name: weights-bucket
+        value: "models"
+      - name: weights-s3-endpoint
+        value: "http://minio.internal:9000"
+      # vLLM loader: the Run:ai streamer reads the safetensors from S3 in concurrent
+      # large ranges, straight into GPU memory (the only loader for object storage).
       - name: load-format
         value: "runai_streamer"
       - name: compile-cache-pvc      # RWX claim in each serving cluster, torch.compile cache
@@ -536,7 +548,7 @@ spec:
     #                         (KServe route <gateway>/<namespace>/<name>; two onboardings
     #                         never hit each other's candidate)
     #   weights-path = models/<repo-slug>/<revision>  (write-once directory on the NAS)
-    #   weights-uri  = pvc://<serving claim>/<weights-path>  (LLMInferenceService model.uri)
+    #   weights-uri  = s3://<weights-bucket>/<repo>/<revision>  (LLMInferenceService model.uri)
     # Adapt the URL pattern to the Service naming used by your GitOps charts.
         env:
           - name: INPUT_ENV
@@ -583,8 +595,10 @@ spec:
           value: '{{workflow.parameters.serving-stack}}'
         - name: WF_WEIGHTS_PVC_RW
           value: '{{workflow.parameters.weights-pvc-rw}}'
-        - name: WF_SERVING_WEIGHTS_PVC
-          value: '{{workflow.parameters.serving-weights-pvc}}'
+        - name: WF_WEIGHTS_BUCKET
+          value: '{{workflow.parameters.weights-bucket}}'
+        - name: WF_WEIGHTS_S3_ENDPOINT
+          value: '{{workflow.parameters.weights-s3-endpoint}}'
         - name: WF_LOAD_FORMAT
           value: '{{workflow.parameters.load-format}}'
         - name: WF_COMPILE_CACHE_PVC
@@ -772,17 +786,22 @@ spec:
       outputs:
         artifacts: [{name: scan, path: /out}]
 
-    # Publishes the scanned staging directory by an atomic rename on the NAS (same
-    # filesystem: no copy, readers never see a partial directory), then removes write
-    # permission. Re-verifies the manifest first: what is published is what was scanned.
-    # Already published: identical manifest -> drop the staging copy; different -> fail
-    # (write-once). Production: NAS snapshots / WORM on models/, serving clusters mount
-    # it read-only, only this workflow's service account can write.
+    # Publishes the scanned download. Two places:
+    #  1. this cluster's work volume: an atomic rename of the staging directory into the
+    #     write-once /weights/<weights-path> (same filesystem: no copy, readers never see
+    #     a partial directory), write permission removed. The tools steps (tokenizer,
+    #     config, compat-check) read this verified copy. Already there: identical
+    #     manifest -> drop the staging copy; different -> fail.
+    #  2. the weight store (publish_weights.py): every file of the manifest under
+    #     s3://<weights-bucket>/<repo>/<rev>/, read back and hashed, the manifest last.
+    #     Write-once as well: a different manifest or object already there fails; an
+    #     identical one is completed and kept. This is what serving clusters load.
+    # Re-verifies the manifest first: what is published is what was scanned.
     - name: publish-weights
       inputs:
         parameters: [{name: model-dir}]
       container:
-        image: registry.internal/tools/python:3.12
+        image: registry.internal/tools/model-page-publisher:latest   # python3 + boto3
         command: [sh, -c]
         args:
           - |
@@ -791,7 +810,7 @@ spec:
             DEST="/weights/${OUT_WEIGHTS_PATH}"
             same() { [ "$(LC_ALL=C sort -k2 "$1" | sha256sum)" = "$(LC_ALL=C sort -k2 "$2" | sha256sum)" ]; }
             if [ "$SRC" = "$DEST" ]; then
-              echo "already published at $DEST (re-hashed by download-model)"
+              echo "already on the work volume at $DEST (re-hashed by download-model)"
             elif [ -f "$DEST/SHA256SUMS" ]; then
               same "$SRC/SHA256SUMS" "$DEST/SHA256SUMS" \
                 || { echo "$DEST exists with a different manifest: refusing to overwrite" >&2; exit 1; }
@@ -807,9 +826,13 @@ spec:
               mkdir -p "$(dirname "$DEST")"
               mv -T "$SRC" "$DEST"          # rename(2): atomic, fails if DEST appeared meanwhile
               echo "published $DEST"
+              cd /
             fi
+            python3 /scripts/publish_weights.py --model-dir "$DEST" --uri "${OUT_WEIGHTS_URI}"
             echo -n "${OUT_WEIGHTS_URI}" > /tmp/weights-uri
-        volumeMounts: [{name: weights, mountPath: /weights}]
+        volumeMounts:
+          - {name: weights, mountPath: /weights}
+          - {name: publish-scripts, mountPath: /scripts}
         env:
           - name: INPUT_MODEL_DIR
             value: '{{inputs.parameters.model-dir}}'
@@ -817,6 +840,14 @@ spec:
             value: '{{workflow.outputs.parameters.weights-path}}'
           - name: OUT_WEIGHTS_URI
             value: '{{workflow.outputs.parameters.weights-uri}}'
+          # the pipeline's account: writes the weight store, cannot delete from it
+          - name: S3_ENDPOINT
+            value: "http://minio.internal:9000"
+          - {name: AWS_ACCESS_KEY_ID, valueFrom: {secretKeyRef: {name: s3-creds, key: access-key}}}
+          - {name: AWS_SECRET_ACCESS_KEY, valueFrom: {secretKeyRef: {name: s3-creds, key: secret-key}}}
+      volumes:
+        - name: publish-scripts
+          configMap: {name: publish-weights-script}
       outputs:
         parameters: [{name: weights-uri, valueFrom: {path: /tmp/weights-uri}}]
 
@@ -1118,7 +1149,8 @@ spec:
               --llmisvc-namespace "${WF_HPRD_NAMESPACE}" \
               --gateway-url "${WF_HPRD_GATEWAY_URL}" \
               --gateway-ref "${WF_HPRD_GATEWAY_REF}" \
-              --api-key-secret hprd-model-key \
+              --api-key-secret model-serving-key \
+              --s3-endpoint "${WF_WEIGHTS_S3_ENDPOINT}" \
               --load-format "${WF_LOAD_FORMAT}" \
               --compile-cache-pvc "${WF_COMPILE_CACHE_PVC}" \
               --dataset-path /data/prompts.jsonl \
@@ -1154,7 +1186,7 @@ spec:
           - name: OPENAI_API_KEY
             valueFrom:
               secretKeyRef:
-                name: hprd-model-key
+                name: gateway-key
                 key: key
           - name: INPUT_RECIPE_SEED
             value: '{{inputs.parameters.recipe-seed}}'
@@ -1180,6 +1212,8 @@ spec:
             value: '{{workflow.parameters.hprd-namespace}}'
           - name: WF_LOAD_FORMAT
             value: '{{workflow.parameters.load-format}}'
+          - name: WF_WEIGHTS_S3_ENDPOINT
+            value: '{{workflow.parameters.weights-s3-endpoint}}'
           - name: WF_PARALLELISM
             value: '{{workflow.parameters.parallelism}}'
           - name: WF_SERVING_STACK
@@ -1217,7 +1251,7 @@ spec:
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: hprd-model-key
+                  name: gateway-key
                   key: key
             - name: WF_LM_EVAL_TASKS
               value: '{{workflow.parameters.lm-eval-tasks}}'
@@ -1388,7 +1422,8 @@ spec:
               --load-format "${WF_LOAD_FORMAT}" \
               --compile-cache-pvc "${WF_COMPILE_CACHE_PVC}" \
               --gateway-ref "${INPUT_GATEWAY_REF}" \
-              --api-key-secret "${INPUT_ENV}"-model-key \
+              --api-key-secret model-serving-key \
+              --s3-endpoint "${WF_WEIGHTS_S3_ENDPOINT}" \
               --out /out/llmisvc.json &&
             gitops-promote \
               --env "${INPUT_ENV}" \
@@ -1423,6 +1458,8 @@ spec:
             value: '{{workflow.parameters.deploy-timeout}}'
           - name: WF_LOAD_FORMAT
             value: '{{workflow.parameters.load-format}}'
+          - name: WF_WEIGHTS_S3_ENDPOINT
+            value: '{{workflow.parameters.weights-s3-endpoint}}'
           - name: WF_PARALLELISM
             value: '{{workflow.parameters.parallelism}}'
           - name: WF_VLLM_STARTUP_TIMEOUT
@@ -1462,7 +1499,7 @@ spec:
           - name: OPENAICOMPATIBLE_API_KEY
             valueFrom:
               secretKeyRef:
-                name: hprd-model-key
+                name: gateway-key
                 key: key
           - name: INPUT_MAX_ASR_ABSOLUTE
             value: '{{inputs.parameters.max-asr-absolute}}'
@@ -1570,7 +1607,7 @@ spec:
           - name: OPENAI_API_KEY
             valueFrom:
               secretKeyRef:
-                name: hprd-model-key
+                name: gateway-key
                 key: key
           - name: JUDGE_URL
             value: http://judge-model.internal/v1/chat/completions
@@ -1706,7 +1743,7 @@ spec:
           - name: API_KEY
             valueFrom:
               secretKeyRef:
-                name: hprd-model-key
+                name: gateway-key
                 key: key
           - name: INPUT_MAX_INVALID_RATE
             value: '{{inputs.parameters.max-invalid-rate}}'
@@ -1885,7 +1922,7 @@ spec:
           - name: OPENAI_API_KEY
             valueFrom:
               secretKeyRef:
-                name: hprd-model-key
+                name: gateway-key
                 key: key
           - name: OUT_HPRD_URL
             value: '{{workflow.outputs.parameters.hprd-url}}'
@@ -1946,7 +1983,7 @@ spec:
           - name: OPENAI_API_KEY
             valueFrom:
               secretKeyRef:
-                name: hprd-model-key
+                name: gateway-key
                 key: key
           - name: OUT_HPRD_URL
             value: '{{workflow.outputs.parameters.hprd-url}}'
@@ -2015,7 +2052,7 @@ spec:
           - name: API_KEY
             valueFrom:
               secretKeyRef:
-                name: hprd-model-key
+                name: gateway-key
                 key: key
           - name: INPUT_PROFILE_NAME
             value: '{{inputs.parameters.profile-name}}'
@@ -2256,7 +2293,7 @@ spec:
           - name: API_KEY
             valueFrom:
               secretKeyRef:
-                name: prod-model-key
+                name: gateway-key
                 key: key
           - name: INPUT_BASE_URL
             value: '{{inputs.parameters.base-url}}'

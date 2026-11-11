@@ -149,10 +149,10 @@ def test_prepare_slug_is_dns1123(monkeypatch, repo):
     assert len(slug) <= 63
     assert re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", slug), slug
     assert out["model-id"].endswith("@0e9e39f249a16976918f6564b8830bc894c89659")
-    path = "models/" + re.sub(r"[^a-z0-9._-]", "--", repo.lower()) + "/0e9e39f249a16976918f6564b8830bc894c89659"
-    assert out["weights-path"] == path
+    key = re.sub(r"[^a-z0-9._-]", "--", repo.lower()) + "/0e9e39f249a16976918f6564b8830bc894c89659"
+    assert out["weights-path"] == "models/" + key
     defaults = {p["name"]: p.get("value", "") for p in WF["spec"]["arguments"]["parameters"]}
-    assert out["weights-uri"] == f"pvc://{defaults['serving-weights-pvc']}/" + path
+    assert out["weights-uri"] == f"s3://{defaults['weights-bucket']}/" + key
     assert out["hprd-url"].endswith(f"/{defaults['hprd-namespace']}/{slug}")
     assert out["tune-url"].endswith(f"/{slug}-tune")
 
@@ -237,7 +237,9 @@ def test_cache_key_covers_every_tune_input():
     no_effect = {"vllm-startup-timeout",
                  "hf-repo",            # path only; the model-id (repo@revision) is in the key
                  # where the trial runs / is reached, not what is measured (serving-stack is)
-                 "hprd-namespace", "hprd-gateway-url", "hprd-gateway-ref", "compile-cache-pvc"}
+                 "hprd-namespace", "hprd-gateway-url", "hprd-gateway-ref", "compile-cache-pvc",
+                     # where the weights are streamed from, not which weights (model-id is)
+                     "weights-s3-endpoint"}
     for prm in used - no_effect:
         assert key_env[workflow_env_name(prm)] == f"{{{{workflow.parameters.{prm}}}}}", prm
     assert 'key.startswith("WF_")' in key and 'key != "WF_TUNE_CACHE"' in key

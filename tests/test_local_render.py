@@ -38,9 +38,13 @@ def test_overlay_pins_tool_images_and_keeps_runtime_parameter_images(monkeypatch
                "registry.internal/tools/trivy:latest", eval_image, "registry.internal/tools/kubectl:latest"]
     images = {source: source.rsplit(":", 1)[0] + "@sha256:" + chr(ord("a") + i) * 64
               for i, source in enumerate(sources)}
-    monkeypatch.setattr(lr, "gateway_url", lambda name: "http://envoy-" + name)
     patched = lr.patch_workflow(wf, images)
     t = {x["name"]: x for x in patched["spec"]["templates"]}
+    params = {x["name"]: x.get("value") for x in patched["spec"]["arguments"]["parameters"]}
+    # both simulated clusters sit behind the platform's agentgateway
+    for env in ("hprd", "prod"):
+        assert params[f"{env}-gateway-ref"] == "mini-platform/agentgateway-proxy"
+        assert params[f"{env}-gateway-url"] == "http://agentgateway-proxy.mini-platform.svc.cluster.local"
     assert t["sync-runtime"]["container"]["image"] == images["registry.internal/tools/skopeo:latest"]
     assert t["scan-image"]["container"]["image"] == images["registry.internal/tools/trivy:latest"]
     assert t["tune-vllm"]["sidecars"][0]["image"] == images[eval_image]
@@ -101,12 +105,10 @@ def test_destructive_local_scripts_refuse_another_cluster(tmp_path, script, args
     assert log.read_text().splitlines() == ["config current-context"]
 
 
-@pytest.mark.parametrize("override,repository,tag", [
-    (None, "registry.internal/tools/ai-gateway-controller", "v1.1.0-pr2595"),
-    ("mirror.example:5000/controller:reviewed-fix", "mirror.example:5000/controller", "reviewed-fix"),
-])
-def test_installer_persists_patched_gateway_controller_override(tmp_path, override, repository, tag):
-    # Exercise the installer with fake tools, without a cluster, registry or network.
+def test_installer_brings_no_gateway_of_its_own(tmp_path):
+    # Exercise the installer with fake tools, without a cluster, registry or network:
+    # KServe's routes attach to the platform's agentgateway, so no Envoy Gateway,
+    # GatewayClass or Gateway is installed here.
     folder = tmp_path / "infra/kserve"
     folder.mkdir(parents=True)
     script = folder / "install.sh"
@@ -117,17 +119,12 @@ def test_installer_persists_patched_gateway_controller_override(tmp_path, overri
     for name in ("helm", "kubectl"):
         binary = binaries / name
         binary.write_text('#!/bin/bash\nprintf "%s %s\\n" "' + name + '" "$*" >> "$CALL_LOG"\n'
-                          'if [[ "$1 $2" == "show crds" ]]; then printf "spec:\\n  group: gateway.envoyproxy.io\\n"; fi\n'
-                          'if [[ "$*" == *"-f -"* ]]; then cat >/dev/null; fi\n')
+                          'if [[ "$*" == *"-f -"* ]]; then cat >>"$CALL_LOG"; fi\n')
         binary.chmod(0o755)
     log = tmp_path / "calls"
     env = {**os.environ, "PATH": str(binaries) + ":" + os.environ["PATH"], "CALL_LOG": str(log)}
-    env.pop("ENVOY_AI_GATEWAY_IMAGE", None)
-    if override is not None:
-        env["ENVOY_AI_GATEWAY_IMAGE"] = override
     result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    calls = log.read_text().splitlines()
-    controller = next(call for call in calls if call.startswith("helm upgrade -i aieg "))
-    assert "--set-string controller.image.repository=" + repository in controller
-    assert "--set-string controller.image.tag=" + tag in controller
+    calls = log.read_text()
+    assert "helm upgrade -i kserve-llmisvc-resources" in calls
+    assert "envoy" not in calls.lower() and "kind: Gateway" not in calls

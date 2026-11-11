@@ -24,6 +24,9 @@ configMapGenerator:
   - name: model-scan-script
     options: {immutable: true, labels: {onboarding/config-name: model-scan-script}}
     files: [scripts/scan_model.py]
+  - name: publish-weights-script
+    options: {immutable: true, labels: {onboarding/config-name: publish-weights-script}}
+    files: [scripts/publish_weights.py]
   - name: tune-vllm-script            # the tuner imports the renderer
     options: {immutable: true, labels: {onboarding/config-name: tune-vllm-script}}
     files: [scripts/tune_vllm.py, scripts/render_llmisvc.py, scripts/tuning-requirements.txt]
