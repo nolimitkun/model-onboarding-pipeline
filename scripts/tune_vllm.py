@@ -53,6 +53,7 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import re
 import math
 import os
 import signal
@@ -80,6 +81,25 @@ SPACE = {
 
 def suggest_params(trial) -> dict:
     return {k: trial.suggest_categorical(k, v) for k, v in SPACE.items()}
+
+
+def serving_config(text: str) -> dict:
+    """--serving-config: fixed vLLM flags of this model on this hardware, applied to every
+    start (reference pass, trials, releases) and never searched: e.g. enforce-eager where
+    CUDA graphs do not fit, a reasoning or tool-call parser, max-model-len."""
+    cfg = json.loads(text or "{}")
+    if not isinstance(cfg, dict):
+        raise ValueError("--serving-config must be a JSON object of vLLM flags")
+    for k, v in cfg.items():
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", k):
+            raise ValueError(f"--serving-config: {k!r} is not a vLLM flag name (no leading --)")
+        if k in SPACE:
+            raise ValueError(f"--serving-config: {k} is tuned; seed it with --seed-config instead")
+        if k in render_llmisvc.IGNORED:
+            raise ValueError(f"--serving-config: {k} is set by the pipeline itself")
+        if not isinstance(v, (str, int, float, bool)):
+            raise ValueError(f"--serving-config: {k} must be a string, number or boolean")
+    return cfg
 
 
 def invalid_reason(params: dict, max_model_len: int):
@@ -144,7 +164,7 @@ class LlmisvcServer:
         obj = render_llmisvc.render(
             model_id=args.model_id, name=self.name, namespace=self.ns, image=args.image,
             weights_uri=args.weights_uri,
-            vllm_config={"max-model-len": args.max_model_len, **params},
+            vllm_config={"max-model-len": args.max_model_len, **args.fixed, **params},
             parallelism=json.loads(args.parallelism), startup_timeout=args.startup_timeout,
             load_format=args.load_format, compile_cache_pvc=args.compile_cache_pvc,
             gateway_ref=args.gateway_ref, api_key_secret=args.api_key_secret,
@@ -217,7 +237,7 @@ def start_server(args, params: dict, log_path: Path):
     ]
     # same flag semantics as the releases: False = --no-<flag> (dropping it kept the
     # vLLM default, so "chunked prefill off" was never actually tried)
-    cmd += render_llmisvc.vllm_flags(params)
+    cmd += render_llmisvc.vllm_flags({**args.fixed, **params})
     log = open(log_path, "w")
     return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
@@ -442,6 +462,8 @@ def main():
                    help="Optuna trials after the reference pass (0 = keep the defaults)")
     p.add_argument("--seed-config", default="{}",
                    help="JSON object or list: configs to try first (e.g. previous prod best_config)")
+    p.add_argument("--serving-config", default="{}",
+                   help="JSON object: fixed vLLM flags for every start and the releases (not searched)")
     p.add_argument("--recipe-seed", default="{}",
                    help="JSON object: the vLLM recipe's values of search-space keys (tried after --seed-config)")
     p.add_argument("--reference-handoff", default=None,
@@ -459,6 +481,10 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        args.fixed = serving_config(args.serving_config)
+    except ValueError as e:
+        p.error(str(e))
 
     if args.backend == "llmisvc":
         missing = [k for k in ("image", "weights_uri", "llmisvc_name", "llmisvc_namespace", "gateway_url")
@@ -553,6 +579,7 @@ def finalize(args, out_dir: Path, trials: list):
         "traffic_profile": args.profile_name,
         "max_concurrency": args.max_concurrency,
         "slo": {"ttft_p99_ms": args.slo_ttft_ms, "itl_p99_ms": args.slo_itl_ms},
+        **args.fixed,
         **best_rec["params"],
         "metrics": best_rec["metrics"],
     }

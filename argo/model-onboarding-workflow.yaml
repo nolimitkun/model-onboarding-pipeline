@@ -119,6 +119,13 @@ spec:
       # in-flight requests while tuning = expected production concurrency for the profile
       - name: tune-max-concurrency
         value: "64"
+      # Fixed vLLM flags of this model on this hardware: every start (reference pass,
+      # trials) and the releases get them, the search never changes them, and they are
+      # part of the tuning cache key. A JSON object of flag -> value (true = --flag,
+      # false = --no-flag), e.g. {"enforce-eager": true} where CUDA graphs do not fit,
+      # {"reasoning-parser": "qwen3"}. Search-space keys go in tune-seed-config instead.
+      - name: serving-config
+        value: "{}"
       # Configs Optuna tries first: a JSON object or list of objects with search-space
       # keys (a previous prod best_config.json works as is; other keys are ignored).
       - name: tune-seed-config
@@ -613,6 +620,8 @@ spec:
           value: '{{workflow.parameters.tune-max-concurrency}}'
         - name: WF_TUNE_SEED_CONFIG
           value: '{{workflow.parameters.tune-seed-config}}'
+        - name: WF_SERVING_CONFIG
+          value: '{{workflow.parameters.serving-config}}'
         - name: WF_TUNE_CACHE
           value: '{{workflow.parameters.tune-cache}}'
         - name: WF_VLLM_STARTUP_TIMEOUT
@@ -1035,6 +1044,8 @@ spec:
             value: '{{workflow.parameters.parallelism}}'
           - name: WF_SERVING_STACK
             value: '{{workflow.parameters.serving-stack}}'
+          - name: WF_SERVING_CONFIG
+            value: '{{workflow.parameters.serving-config}}'
           - name: WF_SLO_ITL_P99_MS
             value: '{{workflow.parameters.slo-itl-p99-ms}}'
           - name: WF_SLO_TTFT_P99_MS
@@ -1160,6 +1171,7 @@ spec:
               --max-concurrency "${WF_TUNE_MAX_CONCURRENCY}" \
               --n-trials "${WF_TUNE_N_TRIALS}" \
               --seed-config "${WF_TUNE_SEED_CONFIG}" \
+              --serving-config "${WF_SERVING_CONFIG}" \
               --recipe-seed "${INPUT_RECIPE_SEED}" \
               --experiment-context '{"gpu_profile":"'"${WF_GPU_PROFILE}"'","serving_stack":"'"${WF_SERVING_STACK}"'"}' \
               --startup-timeout "${WF_VLLM_STARTUP_TIMEOUT}" \
@@ -1212,6 +1224,8 @@ spec:
             value: '{{workflow.parameters.hprd-namespace}}'
           - name: WF_LOAD_FORMAT
             value: '{{workflow.parameters.load-format}}'
+          - name: WF_SERVING_CONFIG
+            value: '{{workflow.parameters.serving-config}}'
           - name: WF_WEIGHTS_S3_ENDPOINT
             value: '{{workflow.parameters.weights-s3-endpoint}}'
           - name: WF_PARALLELISM

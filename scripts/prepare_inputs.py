@@ -65,6 +65,11 @@ def validate_inputs(params):
     par = json.loads(params["parallelism"])
     from render_llmisvc import check_parallelism
     check_parallelism(par)
+    fixed = json.loads(params["serving-config"])
+    if not isinstance(fixed, dict) or any(
+            not re.fullmatch(r"[a-z][a-z0-9-]*", k) or not isinstance(v, (str, int, float, bool))
+            for k, v in fixed.items()):
+        raise ValueError("serving-config must be a JSON object of vLLM flag -> value")
     seeds = json.loads(params["tune-seed-config"])
     if not isinstance(seeds, (dict, list)) or isinstance(seeds, list) and any(not isinstance(s, dict) for s in seeds):
         raise ValueError("tune-seed-config must be an object or list of objects")

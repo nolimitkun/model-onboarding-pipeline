@@ -131,7 +131,7 @@ def llm_args(tmp_path):
         weights_uri="pvc://model-weights/models/org--m/" + "0" * 40, parallelism='{"tensor": 1}',
         llmisvc_name="m-tune", llmisvc_namespace="model-hprd", gateway_url="http://gw",
         gateway_ref="kserve/gw-hprd", api_key_secret="hprd-model-key", load_format="runai_streamer",
-        compile_cache_pvc="vllm-compile-cache", startup_timeout=60, s3_endpoint="")
+        compile_cache_pvc="vllm-compile-cache", startup_timeout=60, s3_endpoint="", fixed={})
 
 
 def pod(h, ready=True, waiting=""):
@@ -180,7 +180,8 @@ def test_invalid_combo_is_rejected_before_a_start():
 def test_local_backend_passes_false_flags(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(tv.subprocess, "Popen", lambda cmd, **kw: seen.setdefault("cmd", cmd))
-    a = argparse.Namespace(backend="local", model_path="/m", model_id="o/m", tp=1, max_model_len=8192)
+    a = argparse.Namespace(backend="local", model_path="/m", model_id="o/m", tp=1, max_model_len=8192,
+                           fixed={"enforce-eager": True})
     tv.start_server(a, {"enable-chunked-prefill": False, "max-num-seqs": 64}, tmp_path / "log")
     assert "--no-enable-chunked-prefill" in seen["cmd"] and "--max-num-seqs" in seen["cmd"]
 
@@ -303,3 +304,26 @@ def test_all_invalid_benchmarks_are_reported_as_tool_failure(tmp_path):
             "number": 0, "value": 0, "params": {}, "status": "bench_invalid: failed requests"}])
     assert error.value.code == 3
     assert not (tmp_path / "best_config.json").exists()
+
+
+def test_serving_config_is_fixed_flags_only():
+    assert tv.serving_config('{"enforce-eager": true, "reasoning-parser": "qwen3"}') == {
+        "enforce-eager": True, "reasoning-parser": "qwen3"}
+    for bad in ('[]', '{"--enforce-eager": true}', '{"max-num-seqs": 64}',
+                '{"load-format": "auto"}', '{"x": {"a": 1}}'):
+        with pytest.raises(ValueError):
+            tv.serving_config(bad)
+
+
+def test_serving_config_reaches_every_start(tmp_path, monkeypatch):
+    fake = FakeKubectl([[]])
+    monkeypatch.setattr(tv, "kubectl", fake)
+    a = llm_args(tmp_path)
+    a.fixed = {"enforce-eager": True}
+    (tmp_path / "t1").mkdir()
+    tv.LlmisvcServer(a, {"max-num-seqs": 64}, tmp_path / "t1" / "server.log")
+    applied = json.loads(fake.calls[0][1])
+    import shlex
+    args = shlex.split(next(e["value"] for e in applied["spec"]["template"]["containers"][0]["env"]
+                            if e["name"] == "VLLM_ADDITIONAL_ARGS"))
+    assert "--enforce-eager" in args and "--max-num-seqs" in args
