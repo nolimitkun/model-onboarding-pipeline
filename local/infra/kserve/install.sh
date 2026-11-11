@@ -13,6 +13,16 @@ GIE_VERSION=v1.5.0
 LLMD_ROUTER_VERSION=v0.10.0
 ENVOY_GATEWAY_VERSION=v1.8.1
 ENVOY_AI_GATEWAY_VERSION=v1.1.0
+# Tested fix for duplicate InferencePool ext_proc filters (upstream PR #2595).
+# This chart renders repository:tag, so keep the override explicit on every install.
+# The image must already be available to the cluster; override it for another registry.
+ENVOY_AI_GATEWAY_IMAGE=${ENVOY_AI_GATEWAY_IMAGE:-registry.internal/tools/ai-gateway-controller:v1.1.0-pr2595}
+[[ "$ENVOY_AI_GATEWAY_IMAGE" != *@* && "${ENVOY_AI_GATEWAY_IMAGE##*/}" == *:* ]] \
+  || { echo "ENVOY_AI_GATEWAY_IMAGE must be an explicit repository:tag (chart v1.1.0 has no digest field)" >&2; exit 2; }
+AIEG_IMAGE_REPOSITORY=${ENVOY_AI_GATEWAY_IMAGE%:*}
+AIEG_IMAGE_TAG=${ENVOY_AI_GATEWAY_IMAGE##*:}
+[[ "$AIEG_IMAGE_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]*$ && "$AIEG_IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] \
+  || { echo "invalid ENVOY_AI_GATEWAY_IMAGE repository or tag" >&2; exit 2; }
 LWS_VERSION=v0.8.0
 KSERVE_VERSION=v0.21.0
 KSERVE_NS=kserve
@@ -50,7 +60,9 @@ helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm --version "$ENVOY_GAT
 helm upgrade -i aieg-crd oci://docker.io/envoyproxy/ai-gateway-crds-helm --version "$ENVOY_AI_GATEWAY_VERSION" \
   -n envoy-ai-gateway-system --create-namespace
 helm upgrade -i aieg oci://docker.io/envoyproxy/ai-gateway-helm --version "$ENVOY_AI_GATEWAY_VERSION" \
-  -n envoy-ai-gateway-system --create-namespace
+  -n envoy-ai-gateway-system --create-namespace \
+  --set-string "controller.image.repository=$AIEG_IMAGE_REPOSITORY" \
+  --set-string "controller.image.tag=$AIEG_IMAGE_TAG"
 kubectl -n envoy-gateway-system rollout restart deploy/envoy-gateway
 kubectl -n envoy-gateway-system rollout status deploy/envoy-gateway --timeout=300s
 kubectl -n envoy-ai-gateway-system wait --timeout=180s deployment/ai-gateway-controller --for=condition=Available

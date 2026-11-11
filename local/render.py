@@ -25,6 +25,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(__file__).resolve().parent / "build" / "onboarding.yaml"
+IMAGE_LOCK = OUT.parent / "tool-images.json"
+CONFIG_NAME_LABEL = "onboarding/config-name"
 
 # One light probe per family, so every garak category still gets an ASR.
 # Names checked with `garak --list_probes` in the pinned 0.17.0 image.
@@ -61,7 +63,38 @@ LOCAL_PARAMS = {
 }
 
 
-def patch_workflow(wf: dict) -> dict:
+def load_image_lock(path: Path = IMAGE_LOCK) -> dict:
+    if not path.exists():
+        return {}
+    images = json.loads(path.read_text())
+    if not isinstance(images, dict):
+        raise ValueError("tool-images.json must map image tags to pushed repo digests")
+    for source, destination in images.items():
+        if not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:_-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*", source):
+            raise ValueError(f"invalid tool image tag {source!r}")
+        repo = source.rsplit(":", 1)[0]
+        if not isinstance(destination, str) or not re.fullmatch(re.escape(repo) + r"@sha256:[0-9a-f]{64}", destination):
+            raise ValueError(f"invalid pushed repo digest for {source}")
+    return images
+
+
+def pin_workflow_images(node, images: dict):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            node[key] = pin_workflow_images(value, images)
+    elif isinstance(node, list):
+        return [pin_workflow_images(value, images) for value in node]
+    elif isinstance(node, str):
+        # Covers images in containers/init/sidecars and exact env values. Keep
+        # runtime-image placeholders intact, and pin the eval image in cache keys.
+        if node in images:
+            return images[node]
+        for source, destination in images.items():
+            node = node.replace(f"lm-eval-image={source}\n", f"lm-eval-image={destination}\n")
+    return node
+
+
+def patch_workflow(wf: dict, images=None) -> dict:
     spec = wf["spec"]
     local = {**LOCAL_PARAMS, "hprd-gateway-url": gateway_url("gw-hprd"),
              "prod-gateway-url": gateway_url("gw-prod")}
@@ -74,8 +107,8 @@ def patch_workflow(wf: dict) -> dict:
     t["scan-image"]["container"]["image"] = "registry.internal/tools/trivy:latest"
 
     c = t["tune-vllm"]["container"]
-    c["args"][0] = sub(c["args"][0], "--n-trials {{workflow.parameters.tune-n-trials}}",
-                       "--n-trials {{workflow.parameters.tune-n-trials}} --num-prompts 200", "tune budget")
+    c["args"][0] = sub(c["args"][0], "--out-dir /out",
+                       "--num-prompts 200 --out-dir /out", "tune budget")
     for prm in spec["arguments"]["parameters"]:
         if prm["name"] == "tune-n-trials":
             prm["value"] = "4"
@@ -94,25 +127,34 @@ def patch_workflow(wf: dict) -> dict:
 
     c = t["bench-perf"]["container"]
     c["args"][0] = sub(c["args"][0], "kind=max_duration,seconds=120", "kind=max_duration,seconds=30", "guidellm budget")
-    return wf
+    return pin_workflow_images(wf, images or {})
 
 
-def main():
-    docs = list(yaml.safe_load_all(subprocess.check_output(["kubectl", "kustomize", str(ROOT)], text=True)))
+def patch_documents(docs: list, images: dict) -> list:
     out = []
     for d in docs:
-        kind, name = d["kind"], d["metadata"]["name"]
+        if d is None:
+            continue
+        kind = d["kind"]
+        base_name = d["metadata"].get("labels", {}).get(CONFIG_NAME_LABEL)
         if kind == "WorkflowTemplate":
-            d = patch_workflow(d)
-        elif kind == "ConfigMap" and name == "gpu-pool-limits":
+            d = patch_workflow(d, images)
+        elif kind == "ConfigMap" and base_name == "gpu-pool-limits":
             d["data"]["rtx5090x1"] = "1"
-        elif kind == "ConfigMap" and name == "internal-mirrors":
+        elif kind == "ConfigMap" and base_name == "internal-mirrors":
             d["data"].update(pypi="https://pypi.org/simple", hf="https://huggingface.co",
                              # trivy tries the list in order; mirror.gcr.io once served a
                              # manifest whose layer it did not have (BLOB_UNKNOWN, 2026-10-10)
                              **{"trivy-db": "ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2",
                                 "trivy-java-db": "ghcr.io/aquasecurity/trivy-java-db:1,mirror.gcr.io/aquasec/trivy-java-db:1"})
         out.append(d)
+    return out
+
+
+def main():
+    images = load_image_lock()
+    docs = list(yaml.safe_load_all(subprocess.check_output(["kubectl", "kustomize", str(ROOT)], text=True)))
+    out = patch_documents(docs, images)
     OUT.parent.mkdir(exist_ok=True)
     OUT.write_text(yaml.safe_dump_all(out, sort_keys=False, width=10_000))
     print(f"wrote {OUT} ({len(out)} objects)")

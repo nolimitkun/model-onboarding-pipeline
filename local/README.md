@@ -21,9 +21,24 @@ local/
 | `judge-model.internal` | judge stub (token overlap score, NOT a real judge) |
 | notify webhook | echo server, logs are the notifications |
 | docs repo | `git daemon` with a bare repo |
-| GitOps + ArgoCD | `gitops-promote` applying a Deployment/Service with kubectl |
+| GitOps + ArgoCD | `gitops-promote` applying an LLMInferenceService with kubectl |
 | approval sensor | `scripts/approve.sh` |
 
 Local deviations from the base (applied by `render.py`, listed in its header):
 storage class, GPU semaphore key, PyPI mirror, CA-carrying skopeo/trivy images,
 and smaller tuning / garak / GuideLLM budgets.
+
+Setup records the pushed tool image digests in `local/build/tool-images.json`.
+Rendering uses these digests, including the reference-evaluation image in the
+cache identity. Script ConfigMaps use immutable content-hashed names; keep older
+bundles while their workflows are still running.
+
+The Gateway controller override is persisted by the installer. The default is
+`registry.internal/tools/ai-gateway-controller:v1.1.0-pr2595`; build/push that
+reviewed image beforehand, or set `ENVOY_AI_GATEWAY_IMAGE` to the platform's tested
+replacement. Controller readiness will fail if the selected image is unavailable.
+
+Deploy and rollback now require `--transaction <workflow-name>`. Retries retain
+that transaction's first previous-release snapshot. A transaction with no previous
+release removes the failed candidate on rollback; missing or mismatched snapshots
+stop the operation. Deployment failures and failed smoke tests both invoke rollback.

@@ -114,14 +114,32 @@ if ! $SKIP_IMAGES; then
   eval "$(minikube -p "$PROFILE" docker-env)"
   cp "$LOCAL/gitops-promote/gitops-promote" "$ROOT/scripts/render_llmisvc.py" "$LOCAL/images/gitops-cli/"
   for d in skopeo trivy model-page-publisher; do cp "$CA/ca.crt" "$LOCAL/images/$d/"; done
-  declare -A TAGS=([garak]=0.17.0 [lm-eval]=0.4.x [python]=3.12)
+  declare -A TAGS=([garak]=0.17.0 [lm-eval]=0.4.13 [python]=3.12)
+  IMAGE_LOCK_TMP="$(mktemp "$BUILD/tool-images.XXXXXX")"
+  printf '{}\n' > "$IMAGE_LOCK_TMP"
   for d in "$LOCAL"/images/*/; do
     name="$(basename "$d")"
     img="registry.internal/tools/$name:${TAGS[$name]:-latest}"
     # host network: bridge-network builds have no DNS inside the rootless minikube node
     docker build -q --network host -t "$img" "$d"
     docker push -q "$img"
+    # Inspect after push: RepoDigests is the registry manifest digest, not a local image ID.
+    docker image inspect "$img" --format '{{json .RepoDigests}}' \
+      | "$PY" -c 'import json,re,sys
+source, destination = sys.argv[1:]
+repo = source.rsplit(":", 1)[0]
+digests = json.load(sys.stdin) or []
+matches = [ref for ref in digests if re.fullmatch(re.escape(repo) + r"@sha256:[0-9a-f]{64}", ref)]
+if len(matches) != 1:
+    raise SystemExit(f"expected one pushed repo digest for {source}, got {matches}")
+with open(destination) as f:
+    lock = json.load(f)
+lock[source] = matches[0]
+with open(destination, "w") as f:
+    json.dump(lock, f, indent=2, sort_keys=True)
+    f.write("\n")' "$img" "$IMAGE_LOCK_TMP"
   done
+  mv "$IMAGE_LOCK_TMP" "$BUILD/tool-images.json"
   eval "$(minikube -p "$PROFILE" docker-env --unset)"
 fi
 

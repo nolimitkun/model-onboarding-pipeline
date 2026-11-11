@@ -50,7 +50,10 @@ NOTE: `vllm bench serve` flags and result JSON keys change between vLLM versions
 Check them against the runtime image you pinned in "vllm runtime sync".
 """
 import argparse
+import hashlib
+import importlib.metadata
 import json
+import math
 import os
 import signal
 import subprocess
@@ -286,10 +289,37 @@ def run_bench(args, result_file: Path) -> dict:
 
 def score(args, res: dict) -> tuple:
     """(value, metrics, status) of one bench result: throughput if the SLO holds, else 0."""
-    tput = res.get("output_throughput", 0.0)
-    ttft = res.get("p99_ttft_ms", float("inf"))
-    itl = res.get("p99_itl_ms", float("inf"))
-    metrics = {"output_throughput": tput, "p99_ttft_ms": ttft, "p99_itl_ms": itl}
+    keys = ("output_throughput", "p99_ttft_ms", "p99_itl_ms")
+    if not isinstance(res, dict):
+        return 0.0, {}, "bench_invalid: result must be an object"
+    metrics = {k: (res.get(k) if type(res.get(k)) in (int, float)
+                   and math.isfinite(res[k]) else None) for k in keys}
+    completed = res.get("completed")
+    failed = res.get("failed")
+    # Older vLLM releases report one error string per request instead of a
+    # `failed` count. Both forms must establish that every request succeeded.
+    errors = res.get("errors")
+    if failed is None and isinstance(errors, list) and all(isinstance(e, str) for e in errors):
+        failed = sum(bool(e) for e in errors)
+        if type(completed) is int and len(errors) != completed + failed:
+            return 0.0, metrics, "bench_invalid: request/error counts disagree"
+    metrics.update(completed=completed if type(completed) is int else None,
+                   failed=failed if type(failed) is int else None)
+    if type(completed) is not int or completed != args.num_prompts or completed < 1:
+        return 0.0, metrics, "bench_invalid: incomplete benchmark request count"
+    if errors is not None and (not isinstance(errors, list) or not all(isinstance(e, str) for e in errors)):
+        return 0.0, metrics, "bench_invalid: errors must be a list of strings"
+    if type(failed) is not int or failed != 0 or (isinstance(errors, list) and any(errors)):
+        return 0.0, metrics, "bench_invalid: failed requests or missing failure count"
+    for key in keys:
+        value = metrics[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            # Nonfinite values must not leak into the JSON artifacts.
+            metrics[key] = None
+            return 0.0, metrics, f"bench_invalid: {key} must be a finite nonnegative number"
+    tput, ttft, itl = (metrics[k] for k in keys)
+    if tput == 0:
+        return 0.0, metrics, "bench_invalid: output throughput must be positive"
     slo_ok = ttft <= args.slo_ttft_ms and itl <= args.slo_itl_ms
     return (tput if slo_ok else 0.0), metrics, ("ok" if slo_ok else "slo_violated")
 
@@ -349,6 +379,7 @@ def make_objective(args, out_dir: Path):
         tdir = out_dir / f"trial_{trial.number:03d}"
         tdir.mkdir(parents=True, exist_ok=True)
         trial.set_user_attr("params", params)
+        trial.set_user_attr("experiment_hash", args.experiment_hash)
         reason = invalid_reason(params, args.max_model_len)
         if reason:
             trial.set_user_attr("status", f"invalid_config: {reason}")
@@ -419,6 +450,8 @@ def main():
     p.add_argument("--bench-timeout", type=int, default=1800)
     p.add_argument("--study-name", default=None)
     p.add_argument("--storage", default=None, help="e.g. postgresql://... for parallel pods")
+    p.add_argument("--experiment-context", default="{}",
+                   help="JSON object identifying hardware/serving stack for persisted studies")
     p.add_argument("--out-dir", default="/out")
     args = p.parse_args()
 
@@ -439,23 +472,56 @@ def main():
     finalize(args, out_dir, trials)
 
 
+def experiment_hash(args) -> str:
+    """A persisted study can share measurements only for identical experiment inputs."""
+    def file_hash(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    context = json.loads(args.experiment_context)
+    if not isinstance(context, dict):
+        raise ValueError("--experiment-context must be a JSON object")
+    if args.storage and not context:
+        raise ValueError("--storage requires --experiment-context identifying hardware and serving stack")
+    try:
+        vllm_version = importlib.metadata.version("vllm")
+    except importlib.metadata.PackageNotFoundError:
+        vllm_version = None
+    fields = ("model_id", "backend", "model_path", "image", "weights_uri", "tp", "max_model_len",
+              "llmisvc_name", "llmisvc_namespace", "gateway_url", "gateway_ref", "load_format",
+              "compile_cache_pvc", "profile_name", "input_len", "output_len", "num_prompts",
+              "request_rate", "max_concurrency", "slo_ttft_ms", "slo_itl_ms", "bench_timeout")
+    inputs = {k: getattr(args, k, None) for k in fields}
+    inputs.update(context=context, parallelism=json.loads(args.parallelism),
+                  search_space=SPACE, vllm_version=vllm_version,
+                  dataset_sha256=file_hash(args.dataset_path) if args.dataset_path else None,
+                  tuner_sha256=file_hash(__file__), renderer_sha256=file_hash(render_llmisvc.__file__))
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 def run_study(args, out_dir: Path) -> list:
+    if args.n_trials > 0:
+        recipe = json.loads(args.recipe_seed)
+        add_to_space(recipe)
+        args.experiment_hash = experiment_hash(args)
     trials = [reference_pass(args, out_dir)] if args.reference_handoff else []
     if args.n_trials > 0:
         import optuna   # not needed for a reference-only run
         study = optuna.create_study(
-            study_name=args.study_name or f"tune-{args.model_id}",
+            study_name=f"{args.study_name or f'tune-{args.model_id}'}-{args.experiment_hash[:24]}",
             storage=args.storage,
             direction="maximize",
             load_if_exists=True,
             sampler=optuna.samplers.TPESampler(seed=42),
         )
-        recipe = json.loads(args.recipe_seed)
-        add_to_space(recipe)
         for params in seed_params(json.loads(args.seed_config)) + seed_params(recipe):
             study.enqueue_trial(params, skip_if_exists=True)
         study.optimize(make_objective(args, out_dir), n_trials=args.n_trials)
-        trials += [{"number": t.number, "value": t.value, **t.user_attrs} for t in study.trials]
+        trials += [{"number": t.number, "value": t.value, **t.user_attrs} for t in study.trials
+                   if t.user_attrs.get("experiment_hash") == args.experiment_hash]
     return trials
 
 

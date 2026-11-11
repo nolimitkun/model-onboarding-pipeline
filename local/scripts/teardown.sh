@@ -2,6 +2,8 @@
 # Removes everything setup.sh added and gives the GPU back to the platform.
 set -euo pipefail
 PROFILE=mini-platform
+[[ "$(kubectl config current-context)" == "$PROFILE" ]] \
+  || { echo "kubectl context is not $PROFILE; refusing teardown" >&2; exit 1; }
 HERE="$(cd "$(dirname "$0")" && pwd)"
 helm uninstall argo-workflows -n argo || true
 # serving objects first, while the KServe controller can still run their finalizers
