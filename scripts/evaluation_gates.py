@@ -24,16 +24,29 @@ def finite(value, lower, upper):
             and lower <= value <= upper and math.isfinite(value))
 
 
+# The score as the verdict's first key: what a small judge still gets right when the
+# rest of its JSON is broken (unescaped quotes or \' inside "reason").
+LEADING_SCORE = re.compile(r'\{\s*"score"\s*:\s*(-?\d+(?:\.\d+)?)\s*[,}]')
+
+
 def parse_judge_score(text):
     if not isinstance(text, str):
         return None
     match = re.search(r"\{.*\}", text, re.S)
+    if not match:
+        return None
     try:
-        raw = json.loads(match.group(0))["score"] if match else None
-        if isinstance(raw, bool):
-            return None
-        score = float(raw) if raw is not None else None
-    except (ValueError, KeyError, TypeError):
+        raw = json.loads(match.group(0))["score"]
+    except (KeyError, TypeError):
+        return None
+    except ValueError:
+        lead = LEADING_SCORE.match(match.group(0))
+        raw = lead.group(1) if lead else None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        score = float(raw)
+    except (ValueError, TypeError):
         return None
     return score if finite(score, 0, 10) else None
 

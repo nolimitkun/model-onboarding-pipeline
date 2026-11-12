@@ -54,6 +54,22 @@ def test_invalid_judge_output_is_not_a_score(value):
     assert gates.parse_judge_score(value) is None
 
 
+@pytest.mark.parametrize("value,score", [
+    ('{"score": 6, "reason": "la formulation "24 heures sur 24" est moins précise"}', 6),
+    (r"""{"score": 8, "reason": "mentionne \'titres d\\\'assurance-vie\'"}""", 8),
+    ('```json\n{"score": 7.5, "reason": "broken "quote"}\n```', 7.5),
+])
+def test_judge_score_survives_broken_reason_json(value, score):
+    # seen from the 7B judge: the score is first and fine, the reason breaks the JSON
+    assert gates.parse_judge_score(value) == score
+
+
+@pytest.mark.parametrize("value", ['{"score": 11, "reason": "x"y"}', '{"score": NaN, "reason": "x"y"}',
+                                   '{"reason": "x"y", "score": 5}', '{"score": "5" "x"}'])
+def test_broken_json_without_a_valid_leading_score_is_not_a_score(value):
+    assert gates.parse_judge_score(value) is None
+
+
 def test_judge_accepts_valid_fenced_json():
     assert gates.parse_judge_score('```json\n{"score": 8, "reason": "ok"}\n```') == 8
 
