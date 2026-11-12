@@ -7,5 +7,6 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 # Every installed copy, wherever pip finds it (system and the image's own uv).
-ARG PY_UPGRADES="certifi uv pillow"
+# pip too: it vendors its own certifi (pip/_vendor), which the scan reads from its SBOM.
+ARG PY_UPGRADES="pip certifi uv pillow"
 RUN python3 -m pip install --no-cache-dir --upgrade --break-system-packages ${PY_UPGRADES}
