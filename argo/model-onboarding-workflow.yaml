@@ -58,6 +58,12 @@ spec:
       - name: hf-repo
       - name: hf-revision            # pin a commit sha, never "main"
       - name: vllm-version
+      # Repository the runtime is mirrored from, tagged vllm-version: upstream by default,
+      # or the platform's rebuild of it with security fixes (same tag, so recipe and
+      # upstream lookups still match). Either way it is mirrored, pinned by digest and
+      # scanned; the scan gate is the same.
+      - name: vllm-image
+        value: "docker.io/vllm/vllm-openai"
       # model-id, model-slug and the per-model endpoints are computed by the
       # "prepare" step and exported as {{workflow.outputs.parameters.*}}.
       # Key of gpu-pool-limits: how many tuning instances may hold HPRD GPUs at once.
@@ -582,6 +588,8 @@ spec:
           value: '{{workflow.parameters.hf-revision}}'
         - name: WF_VLLM_VERSION
           value: '{{workflow.parameters.vllm-version}}'
+        - name: WF_VLLM_IMAGE
+          value: '{{workflow.parameters.vllm-image}}'
         - name: WF_GPU_PROFILE
           value: '{{workflow.parameters.gpu-profile}}'
         - name: WF_PARALLELISM
@@ -875,12 +883,14 @@ spec:
             set -e
             REPO=registry.internal/runtimes/vllm-openai
             skopeo copy --digestfile /tmp/digest \
-              "docker://docker.io/vllm/vllm-openai:${WF_VLLM_VERSION}" \
+              "docker://${WF_VLLM_IMAGE}:${WF_VLLM_VERSION}" \
               "docker://$REPO:${WF_VLLM_VERSION}"
             echo -n "$REPO@$(cat /tmp/digest)" > /tmp/image
         env:
           - name: WF_VLLM_VERSION
             value: '{{workflow.parameters.vllm-version}}'
+          - name: WF_VLLM_IMAGE
+            value: '{{workflow.parameters.vllm-image}}'
       outputs:
         parameters:
           - {name: digest, valueFrom: {path: /tmp/digest}}

@@ -35,6 +35,8 @@ def test_default_inputs_and_long_trial_names(params):
     ("hprd-namespace", "default; id"), ("hprd-gateway-url", "file:///etc/passwd"),
     ("prod-gateway-url", "https://user:pass@example.test"),
     ("weights-s3-endpoint", "file:///etc"), ("weights-bucket", "../x"),
+    ("vllm-image", "docker.io/vllm/vllm-openai:latest"), ("vllm-image", "x/y; id"),
+    ("vllm-image", "vllm-openai"),
     ("traffic-profile", "../../escape"), ("tune-cache", "anything"),
     ("allow-remote-code", "TRUE"), ("tune-max-concurrency", "0"),
     ("tune-n-trials", "-1"), ("slo-itl-p99-ms", "nan"),

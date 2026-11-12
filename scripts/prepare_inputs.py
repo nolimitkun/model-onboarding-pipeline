@@ -43,6 +43,9 @@ def validate_inputs(params):
             raise ValueError(f"{name} must be a single identifier")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", params["vllm-version"]):
         raise ValueError("vllm-version must be an image tag")
+    # registry host[:port]/path, no tag or digest (vllm-version is the tag)
+    if not re.fullmatch(r"[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+", params["vllm-image"]):
+        raise ValueError("vllm-image must be a repository (registry/path, no tag)")
     for name in ("artifacts-bucket", "weights-bucket"):
         if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", params[name]):
             raise ValueError(f"{name} must be an S3 bucket name")

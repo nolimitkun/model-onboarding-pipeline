@@ -332,6 +332,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 |---|---|---|
 | `hf-repo` / `hf-revision` | — | 必填，revision 必须是完整 commit sha |
 | `vllm-version` | — | 必填，镜像 tag，同步后改用 digest |
+| `vllm-image` | `docker.io/vllm/vllm-openai` | runtime 从哪个仓库同步（tag 是 `vllm-version`）。上游镜像过不了扫描时，用平台重建、打过补丁的同版本镜像（本地 `local/scripts/build-runtime.sh`）；同样同步、固定 digest、过同一个门禁 |
 | `gpu-profile` | `h100x1` | 对应 `gpu-pool-limits` 中的 key |
 | `parallelism` | `{"tensor": 1}` | LLMISVC `spec.parallelism`；pipeline > 1 或 data > dataLocal 时生成多机 worker |
 | `hprd-gateway-url` / `prod-gateway-url` | — | 平台 agentgateway 的地址（本地都是 `http://agentgateway-proxy.mini-platform.svc.cluster.local`） |
