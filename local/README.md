@@ -33,10 +33,13 @@ Rendering uses these digests, including the reference-evaluation image in the
 cache identity. Script ConfigMaps use immutable content-hashed names; keep older
 bundles while their workflows are still running.
 
-The Gateway controller override is persisted by the installer. The default is
-`registry.internal/tools/ai-gateway-controller:v1.1.0-pr2595`; build/push that
-reviewed image beforehand, or set `ENVOY_AI_GATEWAY_IMAGE` to the platform's tested
-replacement. Controller readiness will fail if the selected image is unavailable.
+There is no gateway of the pipeline's own: KServe's routes attach to the
+platform's `mini-platform/agentgateway-proxy`. The namespaces `model-onboarding`,
+`model-hprd` and `model-prod`, the MinIO buckets and accounts, and the Secrets
+`gateway-key`, `s3-creds`, `model-weights-s3` and `model-serving-key` all come from
+the platform's `model-serving` app (mini-platform-deployment); `setup.sh` checks
+for them and stops if they are missing. Weights are published to MinIO bucket
+`models` and streamed from there by vLLM.
 
 Deploy and rollback now require `--transaction <workflow-name>`. Retries retain
 that transaction's first previous-release snapshot. A transaction with no previous

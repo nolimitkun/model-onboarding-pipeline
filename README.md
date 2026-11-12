@@ -30,7 +30,7 @@ flowchart TD
     P[prepare<br/>model-id / slug / gateway URL / weights-uri] --> D[download-model<br/>NAS staging，已发布则不下载<br/>+ HF checksum 校验]
     P --> R[sync-runtime<br/>vLLM 镜像, 固定 digest]
     D --> S[scan-model<br/>静态扫描]
-    S --> W[publish-weights<br/>NAS 上原子 rename，只写一次]
+    S --> W[publish-weights<br/>上传 MinIO，逐个读回校验，只写一次]
     R --> I[scan-image<br/>Trivy]
     W --> C[compat-check]
     I --> C
@@ -74,12 +74,14 @@ flowchart TD
 | | 工具集群 | HPRD 集群 | prod 集群 |
 |---|---|---|---|
 | 运行什么 | Argo Workflows 和所有 step（没有 GPU） | KServe LLMInferenceService：候选 `<slug>`、调优 trial `<slug>-tune` | KServe LLMInferenceService `<slug>` |
-| 权重（NAS） | PVC `weights-pvc-rw`，读写：下载、扫描、发布 | PVC `serving-weights-pvc`，**只读**挂载，`model.uri=pvc://…` | 同 HPRD |
-| 怎么到达 | — | Gateway：`hprd-gateway-url/<ns>/<name>/v1/...` | Gateway：`prod-gateway-url/<ns>/<name>/v1/...` |
+| 权重 | 工作卷 PVC `weights-pvc-rw`：下载、扫描；发布到 MinIO `s3://<weights-bucket>/<repo>/<revision>`（pipeline 账号：可写，不能删） | vLLM 从 MinIO 直接流式读取（`model.uri=s3://…`，只读账号，Secret `model-weights-s3`） | 同 HPRD |
+| 怎么到达 | — | 平台的 agentgateway：`hprd-gateway-url/<ns>/<name>/v1/...`，用 pipeline 的项目 key（Secret `gateway-key`） | 同 HPRD；客户端按 catalog 里的模型名调用 |
 | 怎么部署 | — | 正式版本走 GitOps（`gitops-promote`）；调优 trial 用只限 HPRD namespace 的 kubeconfig（Secret `hprd-tune-kubeconfig`）直接 apply | GitOps |
 
 - 所有 LLMInferenceService 都由 `scripts/render_llmisvc.py` 生成：调优 trial 和正式部署是同一份 spec，调出来的配置就是上线的配置。
 - 每个 serving 集群有一个 RWX 的编译缓存 PVC（`compile-cache-pvc`），同一集群的所有启动（trial 之间、跨 run）共享 torch.compile 结果。
+- **和平台是同一套架构**：没有自己的网关。KServe 给每个 LLMISVC 生成的路由挂在平台的 agentgateway 上（`hprd-gateway-ref` / `prod-gateway-ref`），pipeline 和其他项目一样带项目 key 过 OPA；只有 `deployments: true` 的项目（`model-onboarding`）能访问 `/<serving ns>/...` 这些部署路径，agent 的 key 一律不行。vLLM 的 key（`model-serving-key`）由网关代发，pipeline 不持有。namespace、MinIO bucket 和账号、上面这些 Secret 都由平台（`mini-platform-deployment` 的 `model-serving` app，Vault → VSO）提供。
+- 上线给客户端用：在平台 `catalog/models.yaml` 里加或改一条 `provider: KServe` 的模型（`deployment: model-prod/<slug>`，`servedModel: <model-id>`），网关把逻辑模型名改写成 vLLM 的 served name。
 
 ---
 
@@ -113,13 +115,13 @@ flowchart TD
 | **告警**（交 Gate 1 判断） | 白名单之外的文件、license 不在允许列表、权重总大小与 index 不符 |
 
 - pickle 和自定义代码可以通过 `allow-pickle` / `allow-remote-code` 参数显式放行，放行记录会保留在运行参数和扫描结果中。
-- **权重只在共享 NAS 上存一份，整个流程不复制**：
-  - 下载到 `/weights/.staging/<weights-path>-<workflow>`，扫描通过后，`publish-weights` 在同一文件系统上用 `mv -T` **原子改名**为 `/weights/models/<slug>/<revision>`（`weights-path`），再去掉写权限。读者永远看不到半个目录；
-  - serving 集群用 `model.uri=pvc://<serving-weights-pvc>/<weights-path>`，KServe 直接只读挂载（subPath），没有 storage-initializer 拷贝；
-  - vLLM 用 `--load-format runai_streamer`（`load-format` 参数）并发大块读取，单流读 safetensors 用不满 NAS 带宽；
-  - 重跑同一 revision：已发布就**不再下载**，`download-model` 对已发布目录重新计算 checksum，与清单、HF 公布的 sha256 比对，校验和首次完全相同；
-  - 已发布且清单相同 → 丢弃 staging；清单不同 → 失败（只写一次）。
-- 生产环境的不可变性：`models/` 开 NAS 快照 / WORM；serving 集群只读挂载；只有本 workflow 的 SA 能写。
+- **权重发布到对象存储（平台的 MinIO），serving 直接流式读取**：
+  - 下载到工作卷 `/weights/.staging/<weights-path>-<workflow>`，扫描通过后，`publish-weights` 先在工作卷上 `mv -T` 原子改名为 `/weights/models/<slug>/<revision>`（`weights-path`），再由 `publish_weights.py` 上传到 `weights-uri` = `s3://<weights-bucket>/<repo>/<revision>/`；
+  - 每个文件带 sha256 元数据上传，上传后**读回重算 sha256**；`SHA256SUMS` 最后写，它存在才算“已发布”，serving 永远拿不到半个模型；
+  - 只写一次：已发布且清单相同 → 只补齐缺的对象；清单不同、或同名对象内容不同 → 失败；
+  - serving 用 `model.uri=s3://…`：关掉 KServe 的 storage-initializer，vLLM 用 `--load-format runai_streamer`（`load-format` 参数，S3 模式只能用 runai）直接从 MinIO 并发读取，没有拷贝到本地盘这一步；暂只支持单机；
+  - 重跑同一 revision：工作卷上已发布就**不再下载**，`download-model` 重新计算 checksum，与清单、HF 公布的 sha256 比对。
+- 生产环境的不可变性：`models` bucket 开 versioning + object locking；pipeline 账号可写不可删，serving 账号只读。
 - 计算和校验 checksum 都按 CPU 核数并行：单个 sha256 流读不满 1 GB/s，TB 级 checkpoint 有几百个分片。
 
 ### 2. Runtime 同步
@@ -332,11 +334,13 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 | `vllm-version` | — | 必填，镜像 tag，同步后改用 digest |
 | `gpu-profile` | `h100x1` | 对应 `gpu-pool-limits` 中的 key |
 | `parallelism` | `{"tensor": 1}` | LLMISVC `spec.parallelism`；pipeline > 1 或 data > dataLocal 时生成多机 worker |
-| `hprd-gateway-url` / `prod-gateway-url` | — | 各集群 inference gateway 的地址 |
+| `hprd-gateway-url` / `prod-gateway-url` | — | 平台 agentgateway 的地址（本地都是 `http://agentgateway-proxy.mini-platform.svc.cluster.local`） |
 | `hprd-namespace` / `prod-namespace` | `model-hprd` / `model-prod` | |
-| `hprd-gateway-ref` / `prod-gateway-ref` | `""` | `namespace/name`，空 = KServe 默认 gateway |
-| `weights-pvc-rw` / `serving-weights-pvc` | `model-weights-rw` / `model-weights` | NAS：工具集群读写 / serving 集群只读 |
-| `load-format` | `runai_streamer` | vLLM 权重加载方式 |
+| `hprd-gateway-ref` / `prod-gateway-ref` | `""` | KServe 路由挂到哪个 Gateway，`namespace/name`（本地 `mini-platform/agentgateway-proxy`）；空 = KServe 默认 gateway |
+| `weights-pvc-rw` | `model-weights-rw` | 工具集群的工作卷：下载、扫描 |
+| `weights-bucket` / `weights-s3-endpoint` | `models` / `http://minio.internal:9000` | 权重发布到哪里、serving 从哪里读 |
+| `load-format` | `runai_streamer` | vLLM 权重加载方式（S3 模式必须是 runai） |
+| `serving-config` | `{}` | 这个模型在这类硬件上固定的 vLLM 参数（JSON，flag → 值，`true` = `--flag`）：每次启动（参考评测、trial）和上线都带上，不参与搜索，计入调优缓存 key。例如显存放不下 CUDA graph 时 `{"enforce-eager": true}` |
 | `compile-cache-pvc` | `vllm-compile-cache` | 各 serving 集群的编译缓存 |
 | `serving-stack` | `kserve-v0.21.0` | 记入调优缓存 key |
 | `traffic-profile` | `rag` | 调优与压测共用 |
@@ -366,7 +370,6 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - 脚本 ConfigMap 使用内容哈希名字并标为 immutable；Kustomize 自动改写 WorkflowTemplate 的引用。更新代码后，已提交的 workflow 继续使用原脚本。不要删除仍被运行中的 workflow 引用的旧 ConfigMap。
 - 本地 setup 构建和推送工具镜像后，将实际 RepoDigest 写入 `local/build/tool-images.json`；render 使用它固定工具容器、sidecar 及缓存中的 lm-eval 镜像身份。生产环境仍需提供自己的内部镜像 digest 和准入策略。
 - `scripts/tuning-requirements.txt` 固定 benchmark client 的额外依赖，`lm-eval` 镜像为 `0.4.13`；这些修改仍需在实际的 vLLM 镜像和 GPU 集群验证。
-- 本地 Gateway 安装会保留已测试的 `ENVOY_AI_GATEWAY_IMAGE`（默认 `registry.internal/tools/ai-gateway-controller:v1.1.0-pr2595`）。该镜像需要预先存在且可被节点拉取，可用变量指定平台审核过的替代镜像。
 
 ---
 
@@ -378,9 +381,9 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - [ ] 实现审批 sensor（Argo Events）：写入 `approval-<workflow>-<gate>` ConfigMap → resume `wait` 节点；校验四眼原则
 - [ ] RBAC：只有 sensor 的 service account 能 resume workflow
 - [ ] 实现 `gitops-promote`：`--env --name --manifest FILE --transaction WORKFLOW --wait-healthy --timeout`（把 `render_llmisvc.py` 生成的 LLMISVC 提交到该 env 集群的 GitOps 路径，等它上线；**判断上线用 pod 的 spec 哈希，不能用 LLMISVC 的 Ready**）、`--remove --if-exists`、`--rollback --transaction WORKFLOW`。每个 transaction 在首次部署前记录上一版本（或没有上一版本），重试保留该记录；部署失败和 smoke test 失败都走同一 transaction 的回滚。gitops-cli 镜像需要 python3
-- [ ] 每个 serving 集群：KServe（LLMInferenceService）、Gateway、指向同一 NAS export 的只读 PV/PVC、RWX 编译缓存 PVC、`<env>-model-key` Secret
-- [ ] **Envoy AI Gateway 必须包含 [envoyproxy/ai-gateway#2595](https://github.com/envoyproxy/ai-gateway/pull/2595)**（v1.2.0 及以前都没有）：否则同一个 InferencePool 的 EPP ext_proc filter 按路由 match 重复（KServe 的路由有 16 个 match），每个请求 16 个 EPP 流，约 64 并发起出现 HTTP 500 和空 body。`probe-serving` 会拦下这种情况（见 local/RUN_REPORT.md §6）
-- [ ] 工具集群：NAS 的读写 PV/PVC；HPRD 调优用的 kubeconfig（只授予 HPRD namespace 里 llminferenceservices 和 pods 的权限）放进 Secret `hprd-tune-kubeconfig`
+- [ ] 每个 serving 集群：KServe（LLMInferenceService）、RWX 编译缓存 PVC；平台提供 namespace、agentgateway（打开 inference extension，listener 放行 serving namespace）、Secret `model-weights-s3` 和 `model-serving-key`
+- [ ] 平台：项目 `model-onboarding`（`deployments: true`），其 key 下发到 Secret `gateway-key`；MinIO `models` bucket（versioning + object locking）和两个账号
+- [ ] 工具集群：工作卷的读写 PV/PVC；HPRD 调优用的 kubeconfig（只授予 HPRD namespace 里 llminferenceservices 和 pods 的权限）放进 Secret `hprd-tune-kubeconfig`
 - [ ] `publish_model_page.py` 的 `publish_page` 只推送了分支，需要补上开 PR / MR 的调用
 
 **按环境调整**
@@ -389,7 +392,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - [ ] RWX 存储类（模板中默认为 `ocs-storagecluster-cephfs`）
 - [ ] `networkpolicy.yaml` 中的网段和 DNS 选择器；如果出网必须走代理，替换 `0.0.0.0/0`
 - [ ] `kustomization.yaml` 中的 `gpu-pool-limits` 和内部 PyPI 地址
-- [ ] Secrets：`hf-token`、`s3-creds`、`hprd-model-key`、`prod-model-key`、`model-registry-token`、`docs-repo`、`notify-webhook`
+- [ ] Secrets：平台提供 `gateway-key`、`s3-creds`（及 serving 侧的 `model-weights-s3`、`model-serving-key`）；自备 `hf-token`、`model-registry-token`、`docs-repo`、`notify-webhook`
 - [ ] `artifacts-bucket` 参数必须是 Argo 默认 artifact 仓库的 bucket
 
 **对照锁定版本核对**
@@ -420,7 +423,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - **大模型的后续优化**（尚未实现）：节点本地 NVMe 预热（KServe LocalModelCache，需先确认 LLMISVC 支持）、按 TP/PP 布局预切分权重（`sharded_state`）、把 PP/EP 加进调优搜索空间。prod 在另一个集群，无法原地接管 HPRD 实例。
 - **多机**：渲染和 KServe webhook 的 server dry-run 已验证（DP worker、PP worker），本地单卡没有实际跑过多机。
 - **AI-BOM**：CycloneDX ML-BOM 尚未生成。
-- **index.json 并发写**：靠同一模型的互斥锁保证；建议在 bucket 上开启 versioning 和 Object Lock。发布重试按 workflow 去重，保留原时间和生命周期状态；原始证据与 envelope 用 conditional create + SHA256 校验，不能覆盖。单个原始评测证据文件上限 5 GiB（权重留在 NAS，不受影响）。
+- **index.json 并发写**：靠同一模型的互斥锁保证；建议在 bucket 上开启 versioning 和 Object Lock。发布重试按 workflow 去重，保留原时间和生命周期状态；原始证据与 envelope 用 conditional create + SHA256 校验，不能覆盖。单个原始评测证据文件上限 5 GiB（权重走 `publish_weights.py` 的分片上传，不受影响）。
 - **Gate 审批记录**：已作为 artifact 输出，但尚未渲染到模型页上。
 - **生命周期**：失败、被拒或超时的 run，如果已经发布过模型页，exit handler 会把它标记为 `withdrawn`（只覆盖 `hprd` 状态，不会改掉 `rolled_back`）。Registry 按 variant 记录状态，而同一个 variant 可能对应多次 run，所以 variant 的状态从它所有 run 的状态推算：只要有一次是 prod，就是 prod。成功的 run 会发一条通知。
 - **日志**：podGC 会删除执行成功的 pod，所以开启了 `archiveLogs`，把主容器日志存进 artifact 仓库。
