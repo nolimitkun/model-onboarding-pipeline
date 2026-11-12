@@ -125,3 +125,8 @@ def test_read_back_mismatch_fails_before_the_manifest(tmp_path):
 def test_manifest_paths_cannot_escape(line):
     with pytest.raises(ValueError):
         pw.parse_manifest(line)
+
+
+def test_manifest_digest_is_the_sha256_of_the_manifest_bytes(tmp_path):
+    d = model(tmp_path, FILES)
+    assert pw.manifest_digest(d) == hashlib.sha256((d / "SHA256SUMS").read_bytes()).hexdigest()

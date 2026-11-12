@@ -55,6 +55,11 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def manifest_digest(model_dir: Path) -> str:
+    """sha256 of the manifest's bytes: pins every file of the revision at once."""
+    return hashlib.sha256((model_dir / MANIFEST).read_bytes()).hexdigest()
+
+
 def sha256_object(s3, bucket: str, key: str) -> str:
     h = hashlib.sha256()
     for chunk in s3.get_object(Bucket=bucket, Key=key)["Body"].iter_chunks(CHUNK):
@@ -127,6 +132,8 @@ def main():
     p.add_argument("--endpoint", default=os.environ.get("S3_ENDPOINT"))
     p.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     p.add_argument("--no-verify", action="store_true", help="skip reading every object back")
+    p.add_argument("--digest-out", type=Path,
+                   help="write the published SHA256SUMS' own sha256 here (the registry records it)")
     a = p.parse_args()
 
     u = urlsplit(a.uri)
@@ -139,6 +146,8 @@ def main():
     import boto3
     s3 = boto3.client("s3", endpoint_url=a.endpoint, region_name="us-east-1")
     print(publish(s3, a.model_dir, u.netloc, prefix, a.workers, not a.no_verify))
+    if a.digest_out:
+        a.digest_out.write_text(manifest_digest(a.model_dir))
 
 
 if __name__ == "__main__":

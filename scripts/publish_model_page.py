@@ -23,7 +23,9 @@ Outputs:
   s3://<bucket>/model-pages/<model_slug>/raw/<workflow>/<step>/<path>      (raw evidence, full tool output)
   s3://<bucket>/model-pages/<model_slug>/index.json                    (page data, all runs)
   <docs repo>/models/<model_slug>.md                                   (rendered page, via PR)
-  Model registry: RegisteredModel / ModelVersion(variant) + custom properties
+  Model registry: RegisteredModel / ModelVersion(variant) + custom properties, and the
+                 version's ModelArtifact: the published weights (uri s3://models/<repo>/<rev>,
+                 the SHA256SUMS digest that pins every file)
 
 NOTE: the Kubeflow Model Registry REST paths and payloads below follow the v1alpha3 API;
 check them against the version shipped with your OpenShift AI release.
@@ -427,6 +429,7 @@ def update_registry(ctx, envelopes, index=None):
             "model_id": ctx["model_id"],
             "runtime_digest": ctx["runtime_digest"],
             "gpu_profile": ctx["gpu_profile"],
+            **({"weights_uri": ctx["weights_uri"]} if ctx.get("weights_uri") else {}),
             "lifecycle_status": lifecycle,
             "workflow": ctx["workflow"],
             "page_index": f"s3://{ctx['bucket']}/{ctx['prefix']}/index.json",
@@ -439,8 +442,38 @@ def update_registry(ctx, envelopes, index=None):
         registry_call("PATCH", f"/model_versions/{existing['id']}",
                       {"customProperties": {**(existing.get("customProperties") or {}),
                                              **body["customProperties"]}})
+        version = existing
     else:
-        registry_call("POST", f"/registered_models/{rm['id']}/versions", body)
+        version = registry_call("POST", f"/registered_models/{rm['id']}/versions", body)
+    if ctx.get("weights_uri"):
+        register_weights(version["id"], ctx)
+
+
+def register_weights(version_id, ctx):
+    """The version's ModelArtifact: where its weights are and which bytes they are.
+    One per version, named after the variant; a re-run updates it in place. Its uri is
+    the published prefix (write-once); manifest_sha256 pins every file through
+    SHA256SUMS, so the registry entry can be checked against the store."""
+    body = {
+        "artifactType": "model-artifact",
+        "name": ctx["variant_id"],
+        "uri": ctx["weights_uri"],
+        "modelFormatName": "safetensors",
+        "customProperties": props({
+            "manifest": ctx["weights_uri"].rstrip("/") + "/SHA256SUMS",
+            "manifest_sha256": ctx.get("weights_manifest_sha256", ""),
+        }),
+    }
+    listed = registry_call("GET", f"/model_versions/{version_id}/artifacts", not_found_ok=True) or {}
+    current = next((a for a in listed.get("items") or [] if a.get("name") == body["name"]), None)
+    if current is None:
+        registry_call("POST", f"/model_versions/{version_id}/artifacts", body)
+    elif current.get("uri") != body["uri"]:
+        raise RuntimeError(f"registry: {body['name']} points at {current.get('uri')}, "
+                           f"not {body['uri']}: a variant's weights never move")
+    else:
+        registry_call("PATCH", f"/model_artifacts/{current['id']}",
+                      {"customProperties": body["customProperties"]})
 
 
 # ------------------------------------------------------------------ lifecycle status
@@ -620,6 +653,9 @@ def main():
     p.add_argument("--hf-revision", required=True)
     p.add_argument("--runtime-digest", default="", help="required to publish; unused with --set-status")
     p.add_argument("--gpu-profile", default="")
+    p.add_argument("--weights-uri", default="", help="the published weights (publish-weights)")
+    p.add_argument("--weights-manifest-sha256", default="",
+                   help="sha256 of the published SHA256SUMS (publish-weights)")
     p.add_argument("--workflow", required=True)
     p.add_argument("--status", default="hprd", help="lifecycle status after this run")
     p.add_argument("--bucket", default=os.environ.get("MODEL_PAGES_BUCKET", "model-onboarding"))
@@ -643,6 +679,8 @@ def main():
         "hf_revision": a.hf_revision,
         "runtime_digest": a.runtime_digest,
         "gpu_profile": a.gpu_profile,
+        "weights_uri": a.weights_uri,
+        "weights_manifest_sha256": a.weights_manifest_sha256,
         "variant_id": variant_id(model_id, a.runtime_digest, best, a.gpu_profile),
         "workflow": a.workflow,
         "status": a.status,

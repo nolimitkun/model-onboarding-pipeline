@@ -474,3 +474,44 @@ def test_no_recipe_is_not_a_failure(monkeypatch):
     assert pmp.adapt_recipe(CTX)["verdict"] == "not_found"
     monkeypatch.setattr(pmp, "load", lambda p: None)
     assert pmp.adapt_recipe(CTX)["verdict"] == "unavailable"
+
+
+def weights_registry(monkeypatch, artifacts):
+    calls = []
+
+    def call(method, path, body=None, not_found_ok=False):
+        calls.append((method, path, body))
+        if method == "GET":
+            return {"items": artifacts}
+        return {"id": "new"}
+
+    monkeypatch.setattr(pmp, "registry_call", call)
+    return calls
+
+
+WEIGHTS_CTX = {"variant_id": "v1", "weights_uri": "s3://models/org--m/abc",
+               "weights_manifest_sha256": "f" * 64}
+
+
+def test_version_gets_its_weights_as_model_artifact(monkeypatch):
+    calls = weights_registry(monkeypatch, [])
+    pmp.register_weights("ver", WEIGHTS_CTX)
+    method, path, body = calls[-1]
+    assert (method, path) == ("POST", "/model_versions/ver/artifacts")
+    assert body["uri"] == "s3://models/org--m/abc" and body["name"] == "v1"
+    assert body["artifactType"] == "model-artifact"
+    assert body["customProperties"]["manifest"]["string_value"] == "s3://models/org--m/abc/SHA256SUMS"
+    assert body["customProperties"]["manifest_sha256"]["string_value"] == "f" * 64
+
+
+def test_rerun_updates_the_artifact_in_place(monkeypatch):
+    calls = weights_registry(monkeypatch, [{"id": "a1", "name": "v1", "uri": "s3://models/org--m/abc"}])
+    pmp.register_weights("ver", WEIGHTS_CTX)
+    assert [(m, p) for m, p, _ in calls] == [("GET", "/model_versions/ver/artifacts"),
+                                             ("PATCH", "/model_artifacts/a1")]
+
+
+def test_a_variants_weights_never_move(monkeypatch):
+    weights_registry(monkeypatch, [{"id": "a1", "name": "v1", "uri": "s3://models/other/xyz"}])
+    with pytest.raises(RuntimeError, match="never move"):
+        pmp.register_weights("ver", WEIGHTS_CTX)

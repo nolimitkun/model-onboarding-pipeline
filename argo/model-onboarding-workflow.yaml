@@ -389,6 +389,9 @@ spec:
               parameters:
                 - {name: best-config,    value: "{{tasks.tune-result.outputs.parameters.best-config}}"}
                 - {name: runtime-digest, value: "{{tasks.sync-runtime.outputs.parameters.digest}}"}
+                - {name: weights-uri, value: "{{tasks.publish-weights.outputs.parameters.weights-uri}}"}
+                - {name: weights-manifest-sha256, value: "{{tasks.publish-weights.outputs.parameters.weights-manifest-sha256}}"}
+
           - name: notify-hprd
             template: notify
             depends: "publish-model-page"
@@ -845,7 +848,8 @@ spec:
               echo "published $DEST"
               cd /
             fi
-            python3 /scripts/publish_weights.py --model-dir "$DEST" --uri "${OUT_WEIGHTS_URI}"
+            python3 /scripts/publish_weights.py --model-dir "$DEST" --uri "${OUT_WEIGHTS_URI}" \
+              --digest-out /tmp/weights-manifest-sha256
             echo -n "${OUT_WEIGHTS_URI}" > /tmp/weights-uri
         volumeMounts:
           - {name: weights, mountPath: /weights}
@@ -859,14 +863,16 @@ spec:
             value: '{{workflow.outputs.parameters.weights-uri}}'
           # the pipeline's account: writes the weight store, cannot delete from it
           - name: S3_ENDPOINT
-            value: "http://minio.internal:9000"
+            value: '{{workflow.parameters.weights-s3-endpoint}}'
           - {name: AWS_ACCESS_KEY_ID, valueFrom: {secretKeyRef: {name: s3-creds, key: access-key}}}
           - {name: AWS_SECRET_ACCESS_KEY, valueFrom: {secretKeyRef: {name: s3-creds, key: secret-key}}}
       volumes:
         - name: publish-scripts
           configMap: {name: publish-weights-script}
       outputs:
-        parameters: [{name: weights-uri, valueFrom: {path: /tmp/weights-uri}}]
+        parameters:
+          - {name: weights-uri, valueFrom: {path: /tmp/weights-uri}}
+          - {name: weights-manifest-sha256, valueFrom: {path: /tmp/weights-manifest-sha256}}
 
     # Mirrors the runtime and records the digest of what was copied.
     # Every later step uses image@digest, so the image that was scanned is
@@ -2154,6 +2160,8 @@ spec:
         parameters:
           - name: best-config
           - name: runtime-digest
+          - name: weights-uri
+          - name: weights-manifest-sha256
         artifacts:
           - {name: scan,         path: /in/scan,            optional: true}
           - {name: trivy,        path: /in/trivy.json,      optional: true}
@@ -2205,6 +2213,10 @@ spec:
             value: '{{inputs.parameters.best-config}}'
           - name: INPUT_RUNTIME_DIGEST
             value: '{{inputs.parameters.runtime-digest}}'
+          - name: INPUT_WEIGHTS_URI
+            value: '{{inputs.parameters.weights-uri}}'
+          - name: INPUT_WEIGHTS_MANIFEST_SHA256
+            value: '{{inputs.parameters.weights-manifest-sha256}}'
           - name: RUN_NAME
             value: '{{workflow.name}}'
           - name: WF_GPU_PROFILE
@@ -2223,6 +2235,8 @@ spec:
               --hf-revision "${WF_HF_REVISION}" \
               --runtime-digest "${INPUT_RUNTIME_DIGEST}" \
               --gpu-profile "${WF_GPU_PROFILE}" \
+              --weights-uri "${INPUT_WEIGHTS_URI}" \
+              --weights-manifest-sha256 "${INPUT_WEIGHTS_MANIFEST_SHA256}" \
               --workflow "${RUN_NAME}" \
               --status hprd
         volumeMounts:
