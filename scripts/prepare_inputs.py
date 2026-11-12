@@ -9,6 +9,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+# Total parameters before quantization: < 4B, 4-15B, 15-70B, 70-250B, > 250B.
+BASELINE_CLASSES = ("xs", "s", "m", "l", "xl")
+
+
 def validate_inputs(params):
     repo = params["hf-repo"]
     parts = repo.split("/")
@@ -46,6 +50,9 @@ def validate_inputs(params):
     # registry host[:port]/path, no tag or digest (vllm-version is the tag)
     if not re.fullmatch(r"[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+", params["vllm-image"]):
         raise ValueError("vllm-image must be a repository (registry/path, no tag)")
+    # evaluation baselines are kept per size class (workflow param baseline-class)
+    if params["baseline-class"] not in BASELINE_CLASSES:
+        raise ValueError(f"baseline-class must be one of {', '.join(BASELINE_CLASSES)}")
     for name in ("artifacts-bucket", "weights-bucket"):
         if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", params[name]):
             raise ValueError(f"{name} must be an S3 bucket name")

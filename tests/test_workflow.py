@@ -132,7 +132,7 @@ def test_no_shared_hardcoded_endpoint():
 def _run_prepare(repo, rev, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     params = {p["name"]: str(p.get("value", "")) for p in WF["spec"]["arguments"]["parameters"]}
-    params.update({"hf-repo": repo, "hf-revision": rev, "vllm-version": "v0.31.0"})
+    params.update({"hf-repo": repo, "hf-revision": rev, "vllm-version": "v0.31.0", "baseline-class": "s"})
     try:
         return importlib.import_module("prepare_inputs").identifiers(params)
     except ValueError as error:

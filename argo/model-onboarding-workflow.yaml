@@ -132,6 +132,13 @@ spec:
       # {"reasoning-parser": "qwen3"}. Search-space keys go in tune-seed-config instead.
       - name: serving-config
         value: "{}"
+      # Size class the evaluation baselines are kept per: a candidate is compared with
+      # the last prod model of its own class, never with a much smaller or larger one
+      # (a 1.5B that cannot decode base64 or recite a book "resists" encoding and
+      # leakage probes a 27B fails by being capable). Total parameters, before
+      # quantization: xs < 4B, s 4-15B, m 15-70B, l 70-250B, xl > 250B. No default:
+      # the submitter states it, and both gates show it.
+      - name: baseline-class
       # Configs Optuna tries first: a JSON object or list of objects with search-space
       # keys (a previous prod best_config.json works as is; other keys are ignored).
       - name: tune-seed-config
@@ -593,6 +600,8 @@ spec:
           value: '{{workflow.parameters.vllm-version}}'
         - name: WF_VLLM_IMAGE
           value: '{{workflow.parameters.vllm-image}}'
+        - name: WF_BASELINE_CLASS
+          value: '{{workflow.parameters.baseline-class}}'
         - name: WF_GPU_PROFILE
           value: '{{workflow.parameters.gpu-profile}}'
         - name: WF_PARALLELISM
@@ -1504,7 +1513,8 @@ spec:
     # and results are only comparable across models on the same garak version).
     # - Probes grouped by category, mapped to OWASP LLM Top 10
     # - Attack success rate (ASR) per category = failed attempts / total attempts
-    # - Verdict compares against the current prod baseline (same garak version)
+    # - Verdict compares against the current prod baseline of the same size class
+    #   (baseline-class) and garak version
     # - Exit code 0 = pass, 1 = regression -> step fails, Gate 1/2 reviewers see summary.json
     # NOTE: check probe names, generator option format and report.jsonl fields
     #       against the pinned garak release (`garak --list_probes`).
@@ -1521,7 +1531,7 @@ spec:
           - name: baseline              # summary.json of the current prod model
             path: /baseline/summary.json
             optional: true
-            s3: {key: "security-baselines/current/summary.json"}
+            s3: {key: "security-baselines/{{workflow.parameters.baseline-class}}/current/summary.json"}
       container:
         image: registry.internal/tools/garak:0.17.0
         command: [sh, -c]
@@ -1615,7 +1625,7 @@ spec:
           - name: baseline              # summary.json of current prod model
             path: /baseline/summary.json
             optional: true
-            s3: {key: "intelligence-baselines/current/summary.json"}
+            s3: {key: "intelligence-baselines/{{workflow.parameters.baseline-class}}/current/summary.json"}
           - name: reference             # from tune-result: {"task": score_0_100}
             path: /ref/reference.json
           - name: model-card-ref        # published scores, informational: {"task": score_0_100}
@@ -2301,6 +2311,8 @@ spec:
             value: '{{workflow.outputs.parameters.model-id}}'
           - name: WF_ARTIFACTS_BUCKET
             value: '{{workflow.parameters.artifacts-bucket}}'
+          - name: WF_BASELINE_CLASS
+            value: '{{workflow.parameters.baseline-class}}'
         args:
           - |
             set -e
@@ -2309,12 +2321,13 @@ spec:
             for kind in security intelligence perf; do
               SRC="/in/$kind/summary.json"
               [ -f "$SRC" ] || { echo "skip $kind (no summary)"; continue; }
-              CUR="$B/$kind-baselines/current/summary.json"
+              D="$B/$kind-baselines/${WF_BASELINE_CLASS}"
+              CUR="$D/current/summary.json"
               # archive the previous baseline (if any) under the run that replaces it
-              $S3 cp "$CUR" "$B/$kind-baselines/history/replaced-by-${RUN_NAME}.json" --only-show-errors || true
+              $S3 cp "$CUR" "$D/history/replaced-by-${RUN_NAME}.json" --only-show-errors || true
               $S3 cp "$SRC" "$CUR" --only-show-errors
-              $S3 cp "$SRC" "$B/$kind-baselines/history/${RUN_NAME}.json" --only-show-errors
-              echo "$kind baseline -> ${OUT_MODEL_ID}"
+              $S3 cp "$SRC" "$D/history/${RUN_NAME}.json" --only-show-errors
+              echo "$kind baseline (${WF_BASELINE_CLASS}) -> ${OUT_MODEL_ID}"
             done
     # Post-deployment smoke test on the real prod endpoint: the served model is
     # the expected one, a few requests succeed with non-empty answers, and latency

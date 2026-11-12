@@ -17,7 +17,8 @@ from prepare_inputs import identifiers, validate_inputs
 def params():
     wf = yaml.safe_load((ROOT / "argo/model-onboarding-workflow.yaml").read_text())
     values = {p["name"]: str(p["value"]) for p in wf["spec"]["arguments"]["parameters"] if "value" in p}
-    return {**values, "hf-repo": "org/model", "hf-revision": "a" * 40, "vllm-version": "v0.31.0"}
+    return {**values, "hf-repo": "org/model", "hf-revision": "a" * 40, "vllm-version": "v0.31.0",
+            "baseline-class": "m"}
 
 
 def test_default_inputs_and_long_trial_names(params):
@@ -37,6 +38,7 @@ def test_default_inputs_and_long_trial_names(params):
     ("weights-s3-endpoint", "file:///etc"), ("weights-bucket", "../x"),
     ("vllm-image", "docker.io/vllm/vllm-openai:latest"), ("vllm-image", "x/y; id"),
     ("vllm-image", "vllm-openai"),
+    ("baseline-class", ""), ("baseline-class", "M"), ("baseline-class", "../current"),
     ("traffic-profile", "../../escape"), ("tune-cache", "anything"),
     ("allow-remote-code", "TRUE"), ("tune-max-concurrency", "0"),
     ("tune-n-trials", "-1"), ("slo-itl-p99-ms", "nan"),
