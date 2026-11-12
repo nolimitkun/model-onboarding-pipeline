@@ -427,6 +427,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - **index.json 并发写**：靠同一模型的互斥锁保证；建议在 bucket 上开启 versioning 和 Object Lock。发布重试按 workflow 去重，保留原时间和生命周期状态；原始证据与 envelope 用 conditional create + SHA256 校验，不能覆盖。单个原始评测证据文件上限 5 GiB（权重走 `publish_weights.py` 的分片上传，不受影响）。
 - **Gate 审批记录**：已作为 artifact 输出，但尚未渲染到模型页上。
 - **生命周期**：失败、被拒或超时的 run，如果已经发布过模型页，exit handler 会把它标记为 `withdrawn`（只覆盖 `hprd` 状态，不会改掉 `rolled_back`）。Registry 按 variant 记录状态，而同一个 variant 可能对应多次 run，所以 variant 的状态从它所有 run 的状态推算：只要有一次是 prod，就是 prod。成功的 run 会发一条通知。
+- **权重登记**：每个 ModelVersion 带一个 ModelArtifact（`model-artifact`，按 variant 命名）：`uri` 是发布的权重 `s3://models/<repo>/<revision>`，`manifest_sha256` 是 `SHA256SUMS` 的 sha256，一个哈希锁定所有文件，可以拿 registry 的记录去对象存储核对。重跑只更新这条记录；同一个 variant 的权重地址变了直接失败。
 - **日志**：podGC 会删除执行成功的 pod，所以开启了 `archiveLogs`，把主容器日志存进 artifact 仓库。
 - **调优质量抽检**：最优配置开了 fp8 KV 时，目前靠 HPRD 与参考评测的对比发现问题，没有在调优阶段单独抽检。
 
