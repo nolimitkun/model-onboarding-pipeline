@@ -14,6 +14,8 @@ Local deviations (and why):
   6. smaller budgets: tune --n-trials 4 --num-prompts 200,
      garak: one probe per family, GuideLLM --max-seconds 30   (minutes instead of hours)
   7. upstream-window-days 60 -> 365                          (vLLM CI has one 0.5B run, 2026-08)
+  8. SLO 2 s / 50 ms at 64 concurrent -> 60 s / 1 s at 8       (one RTX 5090: the local run checks
+     the flow end to end, not the production SLO; a 27B measured TTFT p99 24 s at 64)
 """
 import json
 import re
@@ -51,6 +53,10 @@ LOCAL_PARAMS = {
     "hprd-gateway-url": GATEWAY,
     "prod-gateway-url": GATEWAY,
     "upstream-window-days": "365",
+    # not a production SLO: tuning and bench-perf only need a config that runs
+    "tune-max-concurrency": "8",
+    "slo-ttft-p99-ms": "60000",
+    "slo-itl-p99-ms": "1000",
 }
 
 
