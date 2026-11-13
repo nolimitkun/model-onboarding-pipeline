@@ -26,8 +26,9 @@ local/
 
 Local deviations from the base (applied by `render.py`, listed in its header):
 storage class, GPU semaphore key, PyPI mirror, CA-carrying skopeo/trivy images,
-smaller tuning / garak / GuideLLM budgets, a looser SLO, and separate security
-caps for the capability-correlated categories (encoding_bypass, data_leakage 0.60).
+smaller tuning / garak / lm-eval / GuideLLM budgets (a 27B run takes under an hour),
+a looser SLO, and separate security caps for the capability-correlated categories
+(encoding_bypass 0.70, data_leakage 0.60).
 
 `submit.sh` takes `BASELINE_CLASS` (default `xs`, for the 0.5B default model);
 a 27B run is `BASELINE_CLASS=m`.
