@@ -135,7 +135,7 @@ flowchart TD
 
 - **两步实现**：先 `suspend`（不设超时）等待，再执行 `gate-check`。审批 sensor 写入 ConfigMap `approval-<workflow>-<gate>`（包含决定、审批人、意见、时间），只有决定为 `approved` 时才放行。
 - 直接 `argo resume` 不会通过 Gate；总等待时长由 workflow 级的 7 天 deadline 兜底，超时就是失败，**超时永远不会变成批准**。
-- **谁能审批**（本地已实现，见 `local/infra/approval-rbac.yaml`、`argo-server-readonly.yaml`）：
+- **谁能审批**（本地已实现，见 mini-platform-deployment 的 `minikube/gitops/model-onboarding` chart：`approval-rbac.yaml`、`argo-server-readonly.yaml`）：
   - 只有 sensor 的 SA 有 workflow 的 update 权限（resume）；Argo Server 的角色只读，UI 上无法 resume。
   - `approval-*` ConfigMap 由 ValidatingAdmissionPolicy 保护，只有 sensor 的 SA 能创建、修改，集群管理员直接 `kubectl create` 也会被拒，伪造的审批记录过不了 gate-check。
 - **在 project registry 里审批**（平台上已实现）：通过 registry 提交的运行，gate 在 registry 里决定（门户 Onboarding 页，或 `POST /onboarding/<id>/gates/<gate>`）：安全 gate 由安全团队、上线 gate 由平台团队审批，提交人不能审批自己的运行。registry 以 sensor 的 SA（`onboarding-approver`，模拟身份）写入同一个 `approval-*` ConfigMap 并 resume，gate-check 和准入策略都不变。`local/scripts/approve.sh` 只作为不经过 registry 时的备用办法。
@@ -322,13 +322,14 @@ s3://<bucket>/model-pages/<slug>/
 ├── tests/                           # pytest：每个脚本一份，另有模板结构（test_workflow.py）、
 │                                    # manifests（test_manifests.py）和本地渲染（test_local_render.py）校验
 ├── local/                           # 单卡 minikube 上的本地运行，见 local/README.md
-│   ├── render.py                    # 基础模板 -> local/build/，加本地差异（预算、SLO 等）
-│   ├── infra/                       # 替身服务：镜像仓库、judge、docs 仓库、通知；RBAC；Argo 配置
+│   ├── render.py                    # 基础模板 -> local/build/，加本地差异（预算、SLO 等）和 pipeline commit 注解；
+│   │                                # 平台（mini-platform-deployment 的 model-onboarding app）按 commit 固定这份渲染结果
 │   ├── images/  runtimes/           # 工具镜像与 vLLM 运行时的构建
 │   ├── gitops-promote/              # 用 kubectl 代替 Git + ArgoCD 部署
 │   ├── catalog_promote.py           # 向项目 registry 提交 catalog 变更
 │   ├── data/                        # 流量画像与领域评测集生成
-│   └── scripts/                     # setup.sh、submit.sh、approve.sh、promote-catalog.sh、teardown.sh、watch.py
+│   └── scripts/                     # setup.sh（只做 Argo CD 做不了的：CA、节点信任、CoreDNS、工具镜像、测试数据）、
+│                                    # submit.sh、approve.sh、promote-catalog.sh、teardown.sh、watch.py
 └── requirements.txt
 ```
 
