@@ -70,6 +70,25 @@ for d in registry notify-webhook judge-model docs-git; do
   kubectl -n "$INFRA_NS" rollout status "deploy/$d" --timeout=300s
 done
 
+log "Tuning credentials: kubeconfig of onboarding-tuner (HPRD namespace only)"
+# The app makes the account and its token; Argo CD can't compose a kubeconfig from it.
+for i in $(seq 1 30); do
+  TOKEN="$(kubectl -n model-hprd get secret onboarding-tuner-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d)"
+  [[ -n "$TOKEN" ]] && break; sleep 2
+done
+[[ -n "$TOKEN" ]] || { echo "onboarding-tuner token not issued" >&2; exit 1; }
+KCA="$(kubectl -n model-hprd get secret onboarding-tuner-token -o jsonpath='{.data.ca\.crt}')"
+cat > "$BUILD/hprd-tune-kubeconfig" <<EOF
+apiVersion: v1
+kind: Config
+clusters: [{name: hprd, cluster: {server: "https://kubernetes.default.svc", certificate-authority-data: "$KCA"}}]
+users: [{name: onboarding-tuner, user: {token: "$TOKEN"}}]
+contexts: [{name: hprd, context: {cluster: hprd, user: onboarding-tuner, namespace: model-hprd}}]
+current-context: hprd
+EOF
+kubectl -n "$WF_NS" create secret generic hprd-tune-kubeconfig --from-file=config="$BUILD/hprd-tune-kubeconfig" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
 # ------------------------------------------------------------------ 3. DNS for *.internal
 log "CoreDNS rewrites for *.internal"
 declare -A REWRITES=(

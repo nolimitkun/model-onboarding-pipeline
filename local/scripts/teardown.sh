@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Removes what setup.sh and the pipeline's runs added: the models the runs deployed,
-# the runs, the CA Secret, the CoreDNS rewrites and the node's trust in registry.internal.
+# the runs, the CA and tuner-kubeconfig Secrets, the CoreDNS rewrites and the node's trust in registry.internal.
 # Argo Workflows and the pipeline itself (template, RBAC, volumes, onboarding-infra) are
 # the platform's apps argo-workflows and model-onboarding (mini-platform-deployment):
 # remove them there. KServe and the namespaces it serves in stay too.
@@ -13,6 +13,7 @@ kubectl delete llminferenceservice --all -n model-hprd --ignore-not-found --wait
 kubectl delete llminferenceservice --all -n model-prod --ignore-not-found --wait=true || true
 kubectl delete workflows --all -n model-onboarding --ignore-not-found || true
 kubectl -n onboarding-infra delete secret onboarding-ca --ignore-not-found || true
+kubectl -n model-onboarding delete secret hprd-tune-kubeconfig --ignore-not-found || true
 # Work volume data (/data/onboarding on the node) is kept: scanned weights and compile
 # caches. Published weights stay in the platform's weight store (MinIO bucket models).
 
