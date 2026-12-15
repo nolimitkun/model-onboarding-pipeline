@@ -542,8 +542,10 @@ spec:
               parameters:
                 - name: message
                   value: "{{workflow.outputs.parameters.model-id}} is in prod (run {{workflow.name}}): smoke test passed, baselines promoted."
-        # one GPU: give it back to the models free-gpu scaled down, whatever the outcome
-        - - name: restore-gpu
+          # one GPU: give it back to the models free-gpu scaled down, whatever the outcome.
+          # In this group, not a later one: a later group would not run if a step here
+          # failed. Until the HPRD candidate is gone the prod pod just waits for the GPU.
+          - name: restore-gpu
             template: gpu-handover
             when: "{{workflow.parameters.free-gpu}} == true"
             arguments: {parameters: [{name: action, value: restore}]}

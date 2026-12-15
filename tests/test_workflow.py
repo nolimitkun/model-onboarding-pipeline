@@ -501,9 +501,8 @@ def test_one_gpu_handover_borrows_after_the_security_gate_and_always_gives_back(
     exit_steps = [s for group in TEMPLATES["exit-handler"]["steps"] for s in group]
     restore = next(s for s in exit_steps if s["name"] == "restore-gpu")
     assert "free-gpu" in restore["when"] and "workflow.status" not in restore["when"]
-    # after the HPRD candidate and the tune server are gone
-    groups = TEMPLATES["exit-handler"]["steps"]
-    assert restore in groups[-1] and any(s["name"] == "undeploy-hprd" for s in groups[0])
+    # in the first group: a later group is skipped when a step before it fails
+    assert restore in TEMPLATES["exit-handler"]["steps"][0]
     c = TEMPLATES["gpu-handover"]["container"]
     assert "gpu_handover.py" in c["args"][0]
     assert {"WF_PROD_NAMESPACE", "RUN_NAME", "OUT_MODEL_SLUG"} <= set(env_values(c))
