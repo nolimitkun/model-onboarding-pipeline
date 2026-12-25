@@ -1,5 +1,9 @@
 # Model Onboarding Pipeline
 
+> **已迁移（2026-12）：** 本流水线已并入 [mini-platform-deployment](https://github.com/nolimitkun/mini-platform-deployment) 的 [`model-onboarding-pipeline/`](https://github.com/nolimitkun/mini-platform-deployment/tree/main/model-onboarding-pipeline) 目录，之后的修改都在那里进行。本仓库已归档、只读，保留迁移前的提交历史；迁移前固定的模板和 run 记录的 pipeline commit（只写 sha 的那些）指的是本仓库的提交。
+>
+> **Moved (2026-12):** this pipeline now lives in [mini-platform-deployment](https://github.com/nolimitkun/mini-platform-deployment), under [`model-onboarding-pipeline/`](https://github.com/nolimitkun/mini-platform-deployment/tree/main/model-onboarding-pipeline). This repo is archived and read-only. It keeps the history from before the move; pipeline commits recorded as a bare sha refer to this repo.
+
 把一个 Hugging Face 模型从下载一路带到生产：安全扫描 → HPRD 部署与 vLLM 调优 → 安全 / 智能 / 性能评测 → 模型页 → 人工审批 → 生产部署与验证。
 
 基于 Argo Workflows，运行在 OpenShift AI / Kubernetes 上，部署走 GitOps（ArgoCD）。
